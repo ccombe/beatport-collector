@@ -99,32 +99,16 @@ tracks that only ever existed as a SoundCloud upload. Those often cannot be
 placed by any source and are reported as `no-match` — that is a real answer, not
 a bug, and retrying will not change it.
 
-### Windows and WSL from one checkout
-
-Each side keeps its own virtualenv so they never clobber each other:
-
-```powershell
-# Windows PowerShell -> .venv
-uv sync
-```
-
-```bash
-# WSL -> .venv-wsl (keeps the two environments separate)
-export UV_PROJECT_ENVIRONMENT=.venv-wsl   # add to ~/.bashrc
-uv sync
-```
-
-Run commands on whichever side can see your music. If your library is on a
-Windows drive, run from PowerShell — the tool works with both native Windows
-paths and WSL `/mnt/c/...` paths, and converts between them when reporting.
-
 ## Usage
+
+Run commands using the built native binary (`./dist/beatport-collector`, or
+`dist\beatport-collector.exe` on Windows).
 
 ### Export purchase history
 
 ```bash
-uv run beatport-collector download
-uv run beatport-collector resume path/to/partial.csv   # continue a partial run
+./dist/beatport-collector download
+./dist/beatport-collector resume path/to/partial.csv   # continue a partial run
 ```
 
 Output: `beatport_library_YYYYMMDD_HHmmss.csv`
@@ -132,11 +116,11 @@ Output: `beatport_library_YYYYMMDD_HHmmss.csv`
 ### Download a cart (basket)
 
 ```bash
-uv run beatport-collector cart --list                          # your carts: id, name, markers
-uv run beatport-collector cart                                 # the default cart
-uv run beatport-collector cart --main                          # the main cart (named "cart")
-uv run beatport-collector cart --cart-name "2026 Catch up" --output basket.csv
-uv run beatport-collector cart --cart-id 235126572 --output basket.csv
+./dist/beatport-collector cart --list                          # your carts: id, name, markers
+./dist/beatport-collector cart                                 # the default cart
+./dist/beatport-collector cart --main                          # the main cart (named "cart")
+./dist/beatport-collector cart --cart-name "2026 Catch up" --output basket.csv
+./dist/beatport-collector cart --cart-id 235126572 --output basket.csv
 ```
 
 Downloads the cart's direct tracks **plus every track of every release in
@@ -155,7 +139,7 @@ so the token stays out of shell history and process lists):
 1. Log in at beatport.com and open any page (e.g. your cart).
 2. DevTools Console:
    `(await fetch('/api/auth/session').then(r=>r.json())).token.accessToken`
-3. `BP_TOKEN=<token> uv run beatport-collector cart --main --output basket.csv`
+3. `BP_TOKEN=<token> ./dist/beatport-collector cart --main --output basket.csv`
 
 Selectors: none = the default cart; `--main` = the cart named `cart`
 (these differ once another cart is set as default); `--cart-name` is
@@ -164,8 +148,8 @@ case-insensitive. A `403` prints these instructions and exits 2.
 ### Match local files to purchases
 
 ```bash
-uv run beatport-collector catalog /path/to/music        # build a reusable SQLite index
-uv run beatport-collector scan /path/to/music --csv purchases.csv
+./dist/beatport-collector catalog /path/to/music        # build a reusable SQLite index
+./dist/beatport-collector scan /path/to/music --csv purchases.csv
 ```
 
 Matching priority (first hit wins):
@@ -189,8 +173,8 @@ Output: `beatport_matched_YYYYMMDD_HHmmss.csv` with a `Local File Path` column.
 ### Build playlists
 
 ```bash
-uv run beatport-collector playlist beatport_matched_20260524_123456.csv
-uv run beatport-collector playlist matched.csv --rekordbox   # also Rekordbox XML
+./dist/beatport-collector playlist beatport_matched_20260524_123456.csv
+./dist/beatport-collector playlist matched.csv --rekordbox   # also Rekordbox XML
 ```
 
 Writes `playlists/2025-03.m3u`, `playlists/2025.m3u`, …
@@ -200,7 +184,7 @@ Writes `playlists/2025-03.m3u`, `playlists/2025.m3u`, …
 Find files with missing or junk tags:
 
 ```bash
-uv run beatport-collector scan-tags /path/to/music --output sparse.json
+./dist/beatport-collector scan-tags /path/to/music --output sparse.json
 ```
 
 `sparse.json` lists only the files that need work, with absolute paths.
@@ -210,8 +194,8 @@ uv run beatport-collector scan-tags /path/to/music --output sparse.json
 **1. Look first, then write** (safest — nothing is touched until you approve)
 
 ```bash
-uv run beatport-collector batch sparse.json --progress dryrun.jsonl --workers 4
-uv run beatport-collector batch sparse.json --progress dryrun.jsonl --workers 4 --apply
+./dist/beatport-collector batch sparse.json --progress dryrun.jsonl
+./dist/beatport-collector batch sparse.json --progress dryrun.jsonl --apply
 ```
 
 The dry run resolves every match and logs it. The second command reuses those
@@ -222,7 +206,7 @@ dry run's log to be the thing you approve from — `apply` does the same job
 explicitly:
 
 ```bash
-uv run beatport-collector apply dryrun.jsonl --progress apply_progress.jsonl
+./dist/beatport-collector apply dryrun.jsonl --progress apply_progress.jsonl
 ```
 
 It reuses the matches already in `dryrun.jsonl` and fetches each unique track's
@@ -233,7 +217,7 @@ whichever you find clearer.
 **2. Stream** (recommended for large libraries)
 
 ```bash
-uv run beatport-collector batch sparse.json --progress run.jsonl --apply-now --workers 4
+./dist/beatport-collector batch sparse.json --progress run.jsonl --apply-now
 ```
 
 Looks up, matches and writes **one file at a time**. The first file is tagged as
@@ -243,7 +227,7 @@ mode to use on thousands of tracks.
 **3. Single files**
 
 ```bash
-uv run beatport-collector enrich track1.mp3 "track2.flac" --limit 5
+./dist/beatport-collector enrich track1.mp3 "track2.flac" --limit 5
 ```
 
 ### Useful flags
@@ -276,20 +260,12 @@ A no-match is a completed run, not a failure — it exits 0.
 ### doctor
 
 ```bash
-uv run beatport-collector doctor [--json]
+./dist/beatport-collector doctor [--json]
 ```
 
-Offline environment check (no network): Python version, dependencies,
+Offline environment check (no network): runtime, dependencies,
 Beatport credentials present (never printed), Discogs token present, and
 the drive-guard default. Exits 0 when everything is set, 2 otherwise.
-
-### Shell completion
-
-```bash
-eval "$(register-python-argcomplete beatport-collector)"
-```
-
-Tab-completes subcommands and flags (requires the package installed).
 
 ### Resuming and durability
 
@@ -318,8 +294,9 @@ and the split of responsibilities matters:
   this playlist?", "which of these tracks still need tags?", to get file paths, and
   to drive selection. The `enrich` command accepts `file://` URIs straight from a
   foobar playlist.
-- **This tool writes the tags.** All tag writing goes through mutagen here, so
-  every write is verifiable. There is no tag-writing path through MCP.
+- **This tool writes the tags.** All tag writing goes through the pure-Blood
+  tag engine (`src/audio_tags.blood`) here, so every write is verifiable. There
+  is no tag-writing path through MCP.
 
 Because foobar caches tag state in memory, **reload information from files**
 (option: *File → Reload information from files*) in foobar and Explorer after a
@@ -406,112 +383,46 @@ and verified directly by `src/core_tests.blood`.
 See [docs/adr/0001-blood-language-migration.md](docs/adr/0001-blood-language-migration.md)
 for the Blood architecture, pure-Blood audio tagger, and migration caveats.
 
-Mutation testing (WSL/Linux only — mutmut needs `fork()`):
-
-```bash
-export UV_PROJECT_ENVIRONMENT=.venv-wsl
-uv run --group dev mutmut run --max-children 8  # incremental, safe to stop
-uv run --group dev mutmut results                # survivors to triage
-uv run --group dev mutmut run "beatport_collector.pooling*"  # one module
-```
-
-A full run takes ~5-15 min depending on core count. CI runs it weekly
-(Mondays 06:00 UTC, `.github/workflows/mutation.yml`, advisory, never blocking)
-and uploads the results as an artifact; trigger one early with
-`gh workflow run mutation.yml`. Workflow: kill a survivor with a new test,
-re-run that mutant by name, repeat. State lives in `mutants/` (gitignored);
-delete it to start from scratch.
-
-`mutation-baseline.json` holds the last measured score (and the per-module
-kill counts behind it). The weekly job compares the fresh score against it and
-fails on a drop of more than half a point, so a regression is a red step on the
-run rather than a number in an artifact nobody opens. It fails no merge — the
-job is `continue-on-error` and this workflow is not a required check — and it
-should stay that way while the survivor backlog is this deep: a gate red on its
-first run gets muted inside a week. Raise the baseline by killing survivors,
-never by loosening a `do_not_mutate_pattern`, and say why in the commit when you
-do.
-
-The score measures logic, not prose. `do_not_mutate_patterns` in `pyproject.toml`
-excludes log calls, argparse `help=`/`description=`/`metavar=`, and `print`
-banners, since no test asserts their wording and mutating them only produces
-survivors. Strings a test *does* assert — the progress line, error text — are
-returned rather than printed, so they stay under mutation. When you add a new
-kind of non-behavioural string, add it here rather than writing assertions
-about wording. These are TOML *literal* strings, so backslashes are not
-escapes: a pattern that needs one writes `logger\.\w+`, and `logger\\.\w+`
-silently matches nothing rather than erroring.
-
-Some tests need your real purchase CSV and catalog DB, and skip cleanly without
-them. The matcher parity gate (`tests/test_parity.py`) checks that the in-memory
-and SQLite matchers agree over your real data, so any change to one must keep
-outcomes identical in the other.
-
 ### What CI enforces
 
-`master` requires a PR and three green checks:
+`master` requires a PR and the green `Blood check, lint, test & build` check
+(`.github/workflows/ci.yml`), which runs:
 
-| check | what it proves |
-|---|---|
-| `ubuntu-latest` | lint, format, types and tests on Linux |
-| `windows-latest` | the same on Windows — the library tooling runs on both |
-| `Coverage (100% floor)` | no uncovered line, on both platforms |
-| `SonarCloud Code Analysis` | the SonarCloud quality gate on the PR |
-
-The gate is the thing to watch when a PR is red: it reports the conditions
-(bugs, vulnerabilities, smells, coverage on new code) rather than just
-pass/fail. Both test jobs must pass on **both** platforms — a change that only
-works on one will not merge, which is deliberate, since people run this from
-whichever side can see their music.
-
-SonarCloud reports shape-based findings too, and a few are known false
-positives where the rule cannot see the construct that makes the code correct.
-Those are marked False Positive in the UI with a justification, and
-`matching.py` is the place they cluster: its regexes carry a `(?<!\s)` lookbehind
-that S8786's static check does not model. The invariants those lookbeheads and
-repetition caps enforce are asserted in `tests/test_regex_guards.py` — if you
-touch those patterns, that test is the one to run.
-
-### Coverage
-
-Line coverage is 100% of all 20 modules, and that is enforced as a floor rather
-than a goal: `fail_under = 100` in `pyproject.toml` plus a `Coverage (100% floor)`
-step in CI, so an uncovered new line is a red build. The interesting code here is
-I/O-shaped — tag writers, atomic replaces, resume logs — where the failure modes
-are the bugs, so a branch that never executes is a branch nobody has checked.
-
-Mutation testing is the second gate on that. Line coverage says a line ran;
-mutation says the assertions would notice if it were wrong. A high score with
-weak assertions looks identical to a high score with strong ones, which is why
-the survivors get triaged by hand rather than ignored.
+1. `blood check`
+2. `blood lint`
+3. `blood test`
+4. `blood build -o dist/beatport-collector`
 
 ### Layout
 
-Dependencies flow one way, top to bottom. `matching` has no I/O at all, which
-is what lets the in-memory and SQLite matchers share one implementation of
+Dependencies flow one way, top to bottom. `matching.blood` has no I/O at all,
+which is what lets the in-memory and SQLite matchers share one implementation of
 the text rules without importing each other.
 
 ```
-src/beatport_collector/
-  cli.py            argv parsing, per-command handlers, progress display
-  config.py         constants and URLs
-  paths.py          Windows <-> WSL <-> file:// URI conversion
-  types.py          dataclasses for API payloads and CSV rows
-  session.py        OAuth login against Beatport API v4
-  api.py            purchase-history and cart paging (tracks + releases)
-  http_client.py    all transport: auth header, gap gate, backoff, deadline
-  catalog_api.py    catalog search + track details
-  musicbrainz.py    fallback lookups when Beatport has nothing (no key)
-  discogs.py       second fallback, adds genre (needs DISCOGS_TOKEN)
-  matching.py       pure text normalisation + the purchase-row query model
-  catalog.py        SQLite catalog, tag reading, the strategies in SQL
-  scanner.py        in-memory index, the same strategies in Python, scan CLI
-  playlist.py       .m3u + Rekordbox XML
-  tagger.py         plan -> temp copy -> verify -> atomic replace
-  backends.py       tag container ports (ID3 / Vorbis / MP4)
-  enrich.py         search waterfall, per-file enrichment
-  batch_runner.py   batch/apply orchestration, resume, circuit breaker
-  pooling.py        bounded thread pool with a start-time watchdog
+src/
+  main.blood         host capabilities + AWS-LC TLS wiring
+  cli.blood          argv parsing, per-command handlers, progress output
+  config.blood       constants, URLs, `.env` loading (`config.dotenv`)
+  paths.blood        Windows <-> WSL <-> file:// URI conversion, drive guard
+  csv_io.blood       RFC 4180 CSV reading/writing (`csv`)
+  types.blood        structs for API payloads and CSV rows
+  http_client.blood  transport: bearer auth, backoff, artwork fetch
+  session.blood      OAuth login against Beatport API v4
+  api.blood          purchase-history and cart paging (tracks + releases)
+  catalog_api.blood  catalog search + track details + oldest/duration/title gates
+  musicbrainz.blood  fallback lookups when Beatport has nothing (no key)
+  discogs.blood      second fallback, adds genre (needs DISCOGS_TOKEN)
+  matching.blood     pure text normalisation + the purchase-row query model
+  catalog.blood      SQLite catalog (`bsqlite`), 13 strategies in SQL
+  scanner.blood      in-memory index, 13 strategies in Blood, scan drivers
+  playlist.blood     .m3u + Rekordbox XML
+  audio_tags.blood   pure-Blood MP3/WAV/AIFF/FLAC/M4A tag & duration engine
+  backends.blood     tag container adapters (ID3 / Vorbis / MP4) & junk checks
+  tagger.blood       plan -> temp copy -> verify -> atomic replace
+  enrich.blood       search waterfall, per-file enrichment
+  batch_runner.blood resumable batch/apply orchestration, cache, circuit breaker
+  *_tests.blood      unit, fixture, and parity tests
 ```
 
 ## Troubleshooting

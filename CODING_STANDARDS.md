@@ -2,8 +2,8 @@
 
 Judgement calls only.
 
-Anything ruff, `ty`, the coverage gate or the CI matrix can decide belongs in
-`pyproject.toml` or `.github/workflows/` — **build the check rather than writing
+Anything `blood check`, `blood lint`, `blood test`, or CI can decide belongs in
+`package.blood` or `.github/workflows/` — **build the check rather than writing
 the rule here.** A standard nobody can check is a note; a check is a fact. This
 file is what is left once the tooling has taken everything mechanical.
 
@@ -54,10 +54,11 @@ program.
 
 ## Checks
 
-**Run a check the way CI runs it.** CI runs `ty check src/ tests/`, not
-`ty check src/`. A green local run of a narrower command proves less than it
-appears to, and "it passes locally" is then unfalsifiable. Copy the command out
-of the workflow rather than reconstructing it.
+**Run a check the way CI runs it.** CI runs `blood check`, `blood lint`,
+`blood test`, and `blood build -o dist/beatport-collector`. A green local run of
+a narrower command proves less than it appears to, and "it passes locally" is
+then unfalsifiable. Copy the command out of the workflow rather than
+reconstructing it.
 
 **Verify on the artefact, not on the report.** A tool saying it wrote 22 files is
 not evidence that 22 files changed; read the tags back off disk. Same for a
@@ -74,5 +75,5 @@ the wrong thing. One API call beats two wrong commits.
 
 This file overrides the Fowler smell baseline where the two disagree — a
 documented decision here suppresses the corresponding smell. Conversely, do not
-file a finding that tooling already enforces: if ruff, `ty` or the coverage gate
-would catch it, that is not a review comment.
+file a finding that tooling already enforces: if `blood check`, `blood lint`,
+or `blood test` would catch it, that is not a review comment.

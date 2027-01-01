@@ -12,6 +12,5 @@
 # never has to guess.
 * text=auto eol=lf
 
-# Lockfiles and version pins stay LF and are never rewritten by editors.
-uv.lock text eol=lf
-.python-version text eol=lf
+# Lockfiles stay LF and are never rewritten by editors.
+package.lock text eol=lf
