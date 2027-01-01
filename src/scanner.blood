@@ -1,0 +1,301 @@
+/// In-memory 13-strategy matcher plus CLI-facing scan drivers.
+///
+/// Mirrors `catalog.blood` strategy-for-strategy so both paths agree.
+namespace beatport_collector
+
+priv struct FlatEntry {
+    path: str
+    artist: str
+    album: str
+    clean: str
+    condensed: str
+    artists: Set<str>
+}
+
+pub struct CatalogIndex {
+    by_isrc: Map<str, str>
+    by_album_clean: Map<str, str>
+    by_artist_clean: Map<str, str>
+    by_clean: Map<str, str>
+    flat: Vec<FlatEntry>
+}
+
+priv fn pair_key(a: str, b: str) -> str {
+    "$a\u{0000}$b"
+}
+
+priv fn insert_first(mut m: Map<str, str>, key: str, val: str) {
+    if !m.contains(key) {
+        m.insert(key.clone(), val.clone())
+    }
+}
+
+/// Builds lookup maps + flat scan list from catalog rows.
+pub fn CatalogIndex.build(catalog: [Map<str, str>]) -> CatalogIndex {
+    let by_isrc: Map<str, str> = Map.new()
+    let by_album_clean: Map<str, str> = Map.new()
+    let by_artist_clean: Map<str, str> = Map.new()
+    let by_clean: Map<str, str> = Map.new()
+    let flat: Vec<FlatEntry> = []
+    for entry in catalog {
+        let fp = entry.lookup(FILE_PATH_FIELD) ?? ""
+        let isrc = (entry.lookup("ISRC") ?? "").trim()
+        if !isrc.is_empty() { insert_first(mut by_isrc, isrc, fp) }
+        let artist = norm_artist(entry.lookup("Artist") ?? "")
+        let album = normalize(entry.lookup("Album") ?? "")
+        let clean = clean_title(entry.lookup("Title") ?? "")
+        if !album.is_empty() && !clean.is_empty() {
+            insert_first(mut by_album_clean, pair_key(album, clean), fp)
+        }
+        if !artist.is_empty() && !clean.is_empty() {
+            insert_first(mut by_artist_clean, pair_key(artist, clean), fp)
+        }
+        if !clean.is_empty() {
+            insert_first(mut by_clean, clean, fp)
+        }
+        flat.push(FlatEntry {
+            path: fp
+            artists: artist_set(artist)
+            artist
+            album
+            condensed: clean.replace(" ", "")
+            clean
+        })
+    }
+    CatalogIndex { by_isrc, by_album_clean, by_artist_clean, by_clean, flat }
+}
+
+priv fn album_match(a: str, b: str) -> bool {
+    a == b || a.contains(b) || b.contains(a)
+}
+
+/// Resolves one purchase row against the in-memory `CatalogIndex` (13 strategies).
+pub fn index_match_single(ix: CatalogIndex, row: Map<str, str>) -> str {
+    let q = MatchQuery.from_row(row)
+    let has_fuzzy = MatchQuery.has_fuzzy_keys(q)
+
+    // 1. ISRC
+    if !q.isrc.is_empty() {
+        if ix.by_isrc.lookup(q.isrc) is .Some(p) { return p }
+    }
+    // 2. Album + artist overlap + clean title
+    if !q.album.is_empty() && !q.artist.is_empty() && !q.clean.is_empty() {
+        for r in ix.flat {
+            if r.album == q.album && r.clean == q.clean && artists_overlap(q.artists, r.artists) {
+                return r.path.clone()
+            }
+        }
+    }
+    // 3. Album + clean title
+    if !q.album.is_empty() && !q.clean.is_empty() {
+        if ix.by_album_clean.lookup(pair_key(q.album, q.clean)) is .Some(p) { return p }
+    }
+    // 4. Artist (or first artist) + clean title
+    if !q.artist.is_empty() && !q.clean.is_empty() {
+        if ix.by_artist_clean.lookup(pair_key(q.artist, q.clean)) is .Some(p) { return p }
+        if !q.first_artist.is_empty() {
+            if ix.by_artist_clean.lookup(pair_key(q.first_artist, q.clean)) is .Some(p) { return p }
+        }
+    }
+    // 5. Clean title (any artist)
+    if !q.clean.is_empty() {
+        if ix.by_clean.lookup(q.clean) is .Some(p) { return p }
+    }
+    // 6. Album + title prefix
+    if !q.album.is_empty() && !q.clean.is_empty() {
+        let prefix = "${q.clean} "
+        for r in ix.flat {
+            if r.album == q.album && r.clean.starts_with(prefix) { return r.path.clone() }
+        }
+    }
+    // 7. Artist + title prefix
+    if !q.artist.is_empty() && !q.clean.is_empty() {
+        let prefix = "${q.clean} "
+        for r in ix.flat {
+            if (r.artist == q.artist || r.artist == q.first_artist) && r.clean.starts_with(prefix) {
+                return r.path.clone()
+            }
+        }
+    }
+    // 8. Condensed title (spaces removed), scoped by album
+    if !q.condensed.is_empty() && q.condensed != q.clean && !q.album.is_empty() {
+        if !q.artist.is_empty() {
+            for r in ix.flat {
+                if r.condensed == q.condensed && r.album == q.album && artists_overlap(q.artists, r.artists) {
+                    return r.path.clone()
+                }
+            }
+        }
+        for r in ix.flat {
+            if r.condensed == q.condensed && r.album == q.album {
+                return r.path.clone()
+            }
+        }
+    }
+    // 9. Album substring + exact clean title + artist overlap
+    if has_fuzzy {
+        for r in ix.flat {
+            if r.clean == q.clean && album_match(r.album, q.album) && artists_overlap(q.artists, r.artists) {
+                return r.path.clone()
+            }
+        }
+    }
+    // 10. Condensed + album substring
+    if !q.condensed.is_empty() && !q.album.is_empty() && q.condensed != q.clean {
+        for r in ix.flat {
+            if r.condensed == q.condensed && album_match(r.album, q.album) {
+                return r.path.clone()
+            }
+        }
+    }
+    // 11. Album substring + title prefix either way + artist overlap
+    if has_fuzzy {
+        for r in ix.flat {
+            if album_match(r.album, q.album) && (r.clean.starts_with(q.clean) || q.clean.starts_with(r.clean)) && artists_overlap(q.artists, r.artists) {
+                return r.path.clone()
+            }
+        }
+    }
+    // 12. Album substring + fuzzy Levenshtein title + artist overlap
+    if has_fuzzy {
+        let threshold = if (q.clean.len() / 5) > 2 { q.clean.len() / 5 } else { 2 }
+        for r in ix.flat {
+            if !album_match(r.album, q.album) || r.clean.is_empty() { continue }
+            let ldiff = if r.clean.len() >= q.clean.len() { r.clean.len() - q.clean.len() } else { q.clean.len() - r.clean.len() }
+            if ldiff <= threshold && artists_overlap(q.artists, r.artists) && levenshtein(q.clean, r.clean) <= threshold {
+                return r.path.clone()
+            }
+        }
+    }
+    // 13. Album substring + title contains either way + artist overlap
+    if has_fuzzy {
+        for r in ix.flat {
+            if album_match(r.album, q.album) && !r.clean.is_empty() && (q.clean.contains(r.clean) || r.clean.contains(q.clean)) && artists_overlap(q.artists, r.artists) {
+                return r.path.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Matches purchase rows to in-memory catalog rows. Returns `(augmented, matched, unmatched)`.
+pub fn match_tracks_to_files(
+    purchase_rows: [Map<str, str>],
+    catalog: [Map<str, str>],
+) -> (Vec<Map<str, str>>, u64, u64) {
+    let ix = CatalogIndex.build(catalog)
+    let augmented: Vec<Map<str, str>> = []
+    let matched: u64 = 0
+    let unmatched: u64 = 0
+    for row in purchase_rows {
+        let hit = index_match_single(ix, row)
+        let out: Map<str, str> = Map.new()
+        for k in row.keys_view() {
+            out.insert(k.clone(), row.lookup(k) ?? "")
+        }
+        out.insert(LOCAL_FILE_PATH_FIELD.clone(), hit.clone())
+        augmented.push(move out)
+        if hit.is_empty() { unmatched += 1 } else { matched += 1 }
+    }
+    (augmented, matched, unmatched)
+}
+
+/// Walks `music_dir` for files with missing/junk key tags and encodes a JSON manifest array.
+pub fn scan_sparse_manifest_json(
+    music_dir: str,
+    ext_spec: Option<str>,
+) -> (str, u64, u64) needs { std.sys.Fs } {
+    let exts: Set<str> = Set.new()
+    match ext_spec {
+        .Some(raw) if !raw.trim().is_empty() => {
+            for part in raw.split(",") {
+                let e = ascii_lower_str(part.trim())
+                if !e.is_empty() {
+                    let norm = if e.starts_with(".") { e } else { ".$e" }
+                    let _ = exts.insert(move norm)
+                }
+            }
+        }
+        _ => {
+            for e in AUDIO_EXTENSIONS {
+                let _ = exts.insert(e.clone())
+            }
+        }
+    }
+    let files = find_music_files(music_dir, exts)
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let sparse_count: u64 = 0
+    for fp in files {
+        let cur = current_tags(fp)
+        let (needs, missing) = is_missing_key_tags(fp)
+        if !needs { continue }
+        if sparse_count > 0 { out.push_byte(',') }
+        sparse_count += 1
+        out.push_str("{\"path\":")
+        std.json.push_str_with(mut out, fp, std.json.PutStrOptions {})
+        if cur.len() == 0 {
+            out.push_str(",\"missing\":[\"unreadable\"]}")
+            continue
+        }
+        let dur_ms: u64 = match audio_duration_secs(fp) {
+            .Some(s) if s > 0.0 => (s * 1000.0).to_u64()
+            _ => 0
+        }
+        out.push_str(",\"artist\":")
+        std.json.push_str_with(mut out, cur.lookup("artist") ?? "", std.json.PutStrOptions {})
+        out.push_str(",\"title\":")
+        std.json.push_str_with(mut out, cur.lookup("title") ?? "", std.json.PutStrOptions {})
+        out.push_str(",\"album\":")
+        std.json.push_str_with(mut out, cur.lookup("album") ?? "", std.json.PutStrOptions {})
+        out.push_str(",\"genre\":")
+        std.json.push_str_with(mut out, cur.lookup("genre") ?? "", std.json.PutStrOptions {})
+        out.push_str(",\"date\":")
+        std.json.push_str_with(mut out, cur.lookup("date") ?? "", std.json.PutStrOptions {})
+        out.push_str(",\"duration_ms\":$dur_ms,\"missing\":[")
+        for i in 0..missing.len() {
+            if i > 0 { out.push_byte(',') }
+            std.json.push_str_with(mut out, missing[i], std.json.PutStrOptions {})
+        }
+        out.push_str("]}")
+    }
+    out.push_byte(']')
+    let json = out.to_str() catch { std.Malformed { .. } => "[]" }
+    (json, sparse_count, files.len())
+}
+
+/// Scans `music_dir` and matches against purchase CSV (using SQLite catalog if present).
+pub fn run_scan(
+    music_dir: str,
+    csv_path: str,
+    catalog_path: Option<str>,
+    extensions: Set<str>,
+    output_path: str,
+) -> (u64, u64, u64) needs { std.sys.Fs } fails { CatalogError, std.sys.IoError, std.Malformed, csv.Error, bsqlite.Error } {
+    let purchase_rows = read_csv_file(csv_path)?
+    if purchase_rows.is_empty() {
+        fail CatalogError { message: "Empty purchase CSV: $csv_path" }
+    }
+    let use_catalog = match catalog_path {
+        .Some(dbp) => !dbp.is_empty() && (std.sys.Fs.exists(dbp) ?? false)
+        .None => false
+    }
+    let (augmented, matched, unmatched) = if use_catalog {
+        let dbp = catalog_path ?? ""
+        let db = bsqlite.Database.open(dbp)?
+        defer db.close()
+        catalog_match_all(mut db, purchase_rows.view_of())
+    } else {
+        let files = find_music_files(music_dir, extensions)
+        if files.is_empty() {
+            fail CatalogError { message: "No music files found in $music_dir" }
+        }
+        let catalog: Vec<Map<str, str>> = []
+        for fp in files {
+            catalog.push(file_to_catalog_row(fp))
+        }
+        match_tracks_to_files(purchase_rows.view_of(), catalog.view_of())
+    }
+    write_csv_file(output_path, MATCHED_CSV_FIELDS, augmented.view_of())?
+    (matched, unmatched, purchase_rows.len())
+}

@@ -1,0 +1,91 @@
+/// Tests for pure matching primitives and 13-strategy parity between
+/// `catalog` (SQLite via `bsqlite`) and `scanner` (in-memory index).
+namespace beatport_collector
+
+priv fn make_cat_row(fp: str, artist: str, album: str, title: str, isrc: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert(FILE_PATH_FIELD.clone(), fp.clone())
+    m.insert("Artist", artist.clone())
+    m.insert("Album", album.clone())
+    m.insert("Title", title.clone())
+    m.insert("ISRC", isrc.clone())
+    m.insert("File Size", "1024")
+    m
+}
+
+priv fn make_buy_row(artist: str, album: str, title: str, isrc: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("Artists", artist.clone())
+    m.insert("Release Title", album.clone())
+    m.insert("Title", title.clone())
+    m.insert("ISRC", isrc.clone())
+    m
+}
+
+test "matching normalize strips diacritics and punctuation" {
+    assert normalize("Café del Mar — Sun & Moon") == "cafe del mar sun and moon"
+    assert normalize("Björk – All Is Full…") == "bjork all is full"
+    assert norm_artist("Solomun, Dixon & Friends") == "solomun, dixon & friends"
+}
+
+test "matching clean_title declared_mix split_mix and stem detection" {
+    assert clean_title("Shiver (Cassian Extended Remix)") == "shiver"
+    assert clean_title("Alergias Original Mix") == "alergias"
+    assert clean_title("Track Name - Radio Edit") == "track name"
+    assert clean_title("Song feat. Someone Else") == "song"
+    assert declared_mix("Shiver (Cassian Extended Remix)") == "Cassian Extended Remix"
+    assert declared_mix("Do It Like Me") == ""
+    let (b, m) = split_mix("Mover (Extended Mix)")
+    assert b == "Mover" && m == "Extended Mix"
+    assert is_stem_mix("Instrumental")
+    assert is_stem_mix("A Capella")
+    assert !is_stem_mix("Extended Mix")
+}
+
+test "matching levenshtein and artist overlap" {
+    assert levenshtein("kitten", "sitting") == 3
+    assert levenshtein("same", "same") == 0
+    assert levenshtein("", "abc") == 3
+    let a = artist_set("Bicep, Hammer")
+    let b = artist_set("Bicep & Overmono")
+    let c = artist_set("Totally Different")
+    assert artists_overlap(a, b)
+    assert !artists_overlap(a, c)
+}
+
+test "matching parity between bsqlite catalog and in-memory scanner" {
+    provide { std.sys.MemFs } {
+        let catalog: Vec<Map<str, str>> = [
+            make_cat_row("/lib/isrc.mp3", "Artist A", "Album A", "Track One", "GB1234567890")
+            make_cat_row("/lib/cond.mp3", "Artist B", "Summer EP", "BBC 1 Anthem", "")
+            make_cat_row("/lib/fuzzy.mp3", "Daft Punk", "Discovery Deluxe", "One More Tiem", "")
+            make_cat_row("/lib/pref.mp3", "Solomun", "Nobody Is Not Loved", "Home Extended Mix", "")
+            make_cat_row("/lib/sub.mp3", "Four Tet", "Sixteen Oceans", "Baby", "")
+        ]
+        let db = bsqlite.Database.open_rw(":memory:")?
+        defer db.close()
+        catalog_init_schema(mut db)?
+        for r in catalog {
+            catalog_insert_row(mut db, r)?
+        }
+        let ix = CatalogIndex.build(catalog.view_of())
+
+        let queries: Vec<(Map<str, str>, str)> = [
+            (make_buy_row("Other", "Other", "Other", "GB1234567890"), "/lib/isrc.mp3")
+            (make_buy_row("Artist B", "Summer EP", "BBC1 Anthem", ""), "/lib/cond.mp3")
+            (make_buy_row("Daft Punk", "Discovery", "One More Time", ""), "/lib/fuzzy.mp3")
+            (make_buy_row("Solomun", "Nobody Is Not Loved", "Home", ""), "/lib/pref.mp3")
+            (make_buy_row("Four Tet", "Sixteen Oceans EP", "Baby", ""), "/lib/sub.mp3")
+            (make_buy_row("Nobody", "Nowhere", "Nonexistent Track XYZ", ""), "")
+        ]
+        for (q, want) in queries {
+            let mem_hit = index_match_single(ix, q)
+            let sql_hit = catalog_match_single(mut db, q) ?? ""
+            assert mem_hit == want
+            assert sql_hit == want
+        }
+        let (total, with_isrc) = catalog_stats(mut db)?
+        assert total == 5
+        assert with_isrc == 1
+    }
+}

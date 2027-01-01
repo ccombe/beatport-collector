@@ -1,0 +1,316 @@
+/// Beatport API v4 client for downloads, carts (baskets), and release tracks.
+namespace beatport_collector
+
+/// Error returned when cart selection fails.
+@derive(Show)
+pub struct CartError {
+    pub message: str
+}
+
+/// Fetches a single page from `/v4/my/downloads/` (`.None` on HTTP failure).
+pub fn fetch_downloads_page(
+    token: str,
+    page_number: u64 = 1,
+    per_page: u64 = DEFAULT_PER_PAGE,
+) -> Option<str> needs { http.Client, std.sys.Clock } {
+    let url = "$DOWNLOADS_ENDPOINT?page=$page_number&per_page=$per_page"
+    (try beatport_get_text(url, token)).ok()
+}
+
+/// Parses a raw `/v4/my/downloads/` JSON response into a `DownloadPage`.
+pub fn parse_downloads_page(raw: str) -> DownloadPage {
+    let bv = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bv.view_of())
+    let tracks: Vec<Track> = []
+    if json_arr(c, "results") is .Some(arr) {
+        let iter = arr
+        while (iter.next_elem() ?? .None) is .Some(elem) {
+            if (elem.kind() ?? .Null) is .Object {
+                tracks.push(Track.from_downloads_cursor(elem))
+            }
+        }
+    }
+    DownloadPage {
+        count: json_u64(c, "count", 0)
+        page: json_str(c, "page", "1/1")
+        per_page: json_u64(c, "per_page", DEFAULT_PER_PAGE)
+        results: tracks
+        next_url: json_opt_str(c, "next")
+        previous_url: json_opt_str(c, "previous")
+    }
+}
+
+/// Computes total pages for `count` items and `per_page` (minimum 1).
+pub fn total_pages_for(count: u64, per_page: u64) -> u64 {
+    if per_page == 0 || count == 0 { return 1 }
+    (count + per_page - 1) / per_page
+}
+
+priv fn append_tracks(mut dst: Vec<Track>, move src: Vec<Track>) {
+    let rev: Vec<Track> = []
+    while !src.is_empty() {
+        if (try src.pop()) is .Ok(t) { rev.push(move t) }
+    }
+    while !rev.is_empty() {
+        if (try rev.pop()) is .Ok(t) { dst.push(move t) }
+    }
+}
+
+priv fn append_releases(mut dst: Vec<Release>, move src: Vec<Release>) {
+    let rev: Vec<Release> = []
+    while !src.is_empty() {
+        if (try src.pop()) is .Ok(r) { rev.push(move r) }
+    }
+    while !rev.is_empty() {
+        if (try rev.pop()) is .Ok(r) { dst.push(move r) }
+    }
+}
+
+/// Fetches all pages from `/v4/my/downloads/` with jittered delays.
+pub fn fetch_all_downloads(
+    token: str,
+    per_page: u64 = DEFAULT_PER_PAGE,
+    start_page: u64 = 1,
+    delay_secs: f64 = API_DELAY_SECONDS,
+    max_pages: Option<u64> = .None,
+) -> (Vec<Track>, u64) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ApiError } {
+    let .Some(first) = fetch_downloads_page(token, 1, per_page) else {
+        fail ApiError { message: "Failed to fetch page 1 from downloads API." }
+    }
+    let parsed_first = parse_downloads_page(first)
+    let all_tracks: Vec<Track> = parsed_first.results
+    let total_pages = total_pages_for(parsed_first.count, per_page)
+    let page_limit = match max_pages {
+        .Some(mp) if mp > 0 && (start_page - 1 + mp) < total_pages => start_page - 1 + mp
+        _ => total_pages
+    }
+    std.sys.Stdio.eprintln("  Page 1/$total_pages: ${all_tracks.len()} tracks total")
+    let pg: u64 = 2
+    while pg <= page_limit {
+        if pg < start_page {
+            pg += 1
+            continue
+        }
+        jittered_sleep(delay_secs)
+        let .Some(raw) = fetch_downloads_page(token, pg, per_page) else {
+            std.sys.Stdio.eprintln("  Failed to fetch page $pg. Stopping.")
+            break
+        }
+        let parsed = parse_downloads_page(raw)
+        append_tracks(mut all_tracks, move parsed.results)
+        std.sys.Stdio.eprintln("  Page $pg/$total_pages: ${all_tracks.len()} tracks total")
+        pg += 1
+    }
+    (all_tracks, page_limit)
+}
+
+// ── Carts (baskets) ─────────────────────────────────────────────────────────
+
+/// Parses a bare JSON array of carts from `/v4/my/carts/`.
+pub fn parse_carts_json(raw: str) -> Vec<Cart> {
+    let bv = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bv.view_of())
+    let out: Vec<Cart> = []
+    if !((c.kind() ?? .Null) is .Array) { return out }
+    let iter = c
+    while (iter.next_elem() ?? .None) is .Some(elem) {
+        if (elem.kind() ?? .Null) is .Object {
+            out.push(Cart.from_cursor(elem))
+        }
+    }
+    out
+}
+
+/// Lists the account's carts (`/v4/my/carts/`).
+pub fn fetch_carts(token: str) -> Vec<Cart> needs { http.Client, std.sys.Clock } fails { ApiError } {
+    let raw = beatport_get_text(CARTS_ENDPOINT, token)?
+    parse_carts_json(raw)
+}
+
+priv fn clone_cart(c: Cart) -> Cart {
+    Cart { id: c.id, name: c.name.clone(), is_default: c.is_default, person_id: c.person_id }
+}
+
+/// Selects one cart: by id, else the main cart (`name == "cart"`), else by
+/// case-insensitive name, else the default cart.
+pub fn resolve_cart(
+    carts: [Cart],
+    cart_id: Option<i64> = .None,
+    name: Option<str> = .None,
+    main: bool = false,
+) -> Cart fails { CartError } {
+    if cart_id is .Some(id) {
+        for c in carts {
+            if c.id == id { return clone_cart(c) }
+        }
+    } else if main {
+        for c in carts {
+            if c.name == "cart" { return clone_cart(c) }
+        }
+    } else if name is .Some(want) {
+        let want_lo = ascii_lower_str(want)
+        for c in carts {
+            if ascii_lower_str(c.name) == want_lo { return clone_cart(c) }
+        }
+    } else {
+        for c in carts {
+            if c.is_default { return clone_cart(c) }
+        }
+    }
+    let avail: Vec<str> = []
+    for c in carts {
+        avail.push("${c.id} (${c.name})")
+    }
+    let summary = if avail.is_empty() { "none" } else { std.text.join(avail, ", ") }
+    fail CartError { message: "No matching cart. Available carts: $summary" }
+}
+
+/// Parses a cart-tracks page envelope (`{count, results: [{item_id, item: <Track>}]}`).
+pub fn parse_cart_tracks_page(raw: str) -> (Vec<Track>, u64) {
+    let bv = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bv.view_of())
+    let tracks: Vec<Track> = []
+    if json_arr(c, "results") is .Some(arr) {
+        let iter = arr
+        while (iter.next_elem() ?? .None) is .Some(elem) {
+            if (elem.kind() ?? .Null) is .Object {
+                tracks.push(Track.from_cart_cursor(elem))
+            }
+        }
+    }
+    (tracks, json_u64(c, "count", 0))
+}
+
+/// Parses a cart-releases page envelope (`{count, results: [{item_id, item: <Release>}]}`).
+pub fn parse_cart_releases_page(raw: str) -> (Vec<Release>, u64) {
+    let bv = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bv.view_of())
+    let releases: Vec<Release> = []
+    if json_arr(c, "results") is .Some(arr) {
+        let iter = arr
+        while (iter.next_elem() ?? .None) is .Some(elem) {
+            if (elem.kind() ?? .Null) is .Object {
+                let target = match json_obj(elem, "item") {
+                    .Some(inner) => inner
+                    .None => elem
+                }
+                releases.push(Release.from_cursor(target))
+            }
+        }
+    }
+    (releases, json_u64(c, "count", 0))
+}
+
+/// Parses a release-tracks page envelope (`{count, results: [<Track>]}`).
+pub fn parse_release_tracks_page(raw: str) -> (Vec<Track>, u64) {
+    let bv = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bv.view_of())
+    let tracks: Vec<Track> = []
+    if json_arr(c, "results") is .Some(arr) {
+        let iter = arr
+        while (iter.next_elem() ?? .None) is .Some(elem) {
+            if (elem.kind() ?? .Null) is .Object {
+                tracks.push(Track.from_downloads_cursor(elem))
+            }
+        }
+    }
+    (tracks, json_u64(c, "count", 0))
+}
+
+pub fn fetch_cart_tracks_page(
+    token: str,
+    cart_id: i64,
+    page_number: u64 = 1,
+    per_page: u64 = DEFAULT_PER_PAGE,
+) -> Option<str> needs { http.Client, std.sys.Clock } {
+    let url = "$CARTS_ENDPOINT$cart_id/items/tracks/?page=$page_number&per_page=$per_page"
+    (try beatport_get_text(url, token)).ok()
+}
+
+pub fn fetch_cart_releases_page(
+    token: str,
+    cart_id: i64,
+    page_number: u64 = 1,
+    per_page: u64 = DEFAULT_PER_PAGE,
+) -> Option<str> needs { http.Client, std.sys.Clock } {
+    let url = "$CARTS_ENDPOINT$cart_id/items/releases/?page=$page_number&per_page=$per_page"
+    (try beatport_get_text(url, token)).ok()
+}
+
+pub fn fetch_release_tracks_page(
+    token: str,
+    release_id: i64,
+    page_number: u64 = 1,
+    per_page: u64 = DEFAULT_PER_PAGE,
+) -> Option<str> needs { http.Client, std.sys.Clock } {
+    let url = "$API_BASE/catalog/releases/$release_id/tracks/?page=$page_number&per_page=$per_page"
+    (try beatport_get_text(url, token)).ok()
+}
+
+pub fn fetch_all_cart_tracks(
+    token: str,
+    cart_id: i64,
+    per_page: u64 = DEFAULT_PER_PAGE,
+    delay_secs: f64 = API_DELAY_SECONDS,
+) -> Vec<Track> needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ApiError } {
+    let .Some(first) = fetch_cart_tracks_page(token, cart_id, 1, per_page) else {
+        fail ApiError { message: "Failed to fetch cart tracks page 1." }
+    }
+    let (items, total) = parse_cart_tracks_page(first)
+    let total_pages = total_pages_for(total, per_page)
+    std.sys.Stdio.eprintln("  Page 1/$total_pages: ${items.len()} tracks total")
+    let pg: u64 = 2
+    while pg <= total_pages {
+        jittered_sleep(delay_secs)
+        let .Some(raw) = fetch_cart_tracks_page(token, cart_id, pg, per_page) else { break }
+        let (more, _) = parse_cart_tracks_page(raw)
+        append_tracks(mut items, move more)
+        std.sys.Stdio.eprintln("  Page $pg/$total_pages: ${items.len()} tracks total")
+        pg += 1
+    }
+    items
+}
+
+pub fn fetch_all_cart_releases(
+    token: str,
+    cart_id: i64,
+    per_page: u64 = DEFAULT_PER_PAGE,
+    delay_secs: f64 = API_DELAY_SECONDS,
+) -> Vec<Release> needs { http.Client, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    let .Some(first) = fetch_cart_releases_page(token, cart_id, 1, per_page) else {
+        fail ApiError { message: "Failed to fetch cart releases page 1." }
+    }
+    let (items, total) = parse_cart_releases_page(first)
+    let total_pages = total_pages_for(total, per_page)
+    let pg: u64 = 2
+    while pg <= total_pages {
+        jittered_sleep(delay_secs)
+        let .Some(raw) = fetch_cart_releases_page(token, cart_id, pg, per_page) else { break }
+        let (more, _) = parse_cart_releases_page(raw)
+        append_releases(mut items, move more)
+        pg += 1
+    }
+    items
+}
+
+pub fn fetch_all_release_tracks(
+    token: str,
+    release_id: i64,
+    per_page: u64 = DEFAULT_PER_PAGE,
+    delay_secs: f64 = API_DELAY_SECONDS,
+) -> Vec<Track> needs { http.Client, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    let .Some(first) = fetch_release_tracks_page(token, release_id, 1, per_page) else {
+        fail ApiError { message: "Failed to fetch release $release_id tracks page 1." }
+    }
+    let (items, total) = parse_release_tracks_page(first)
+    let total_pages = total_pages_for(total, per_page)
+    let pg: u64 = 2
+    while pg <= total_pages {
+        jittered_sleep(delay_secs)
+        let .Some(raw) = fetch_release_tracks_page(token, release_id, pg, per_page) else { break }
+        let (more, _) = parse_release_tracks_page(raw)
+        append_tracks(mut items, move more)
+        pg += 1
+    }
+    items
+}

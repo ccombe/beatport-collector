@@ -27,8 +27,8 @@ Vorbis comments for FLAC, and MP4 atoms for M4A.
 
 ## Requirements
 
-- Python 3.13+
-- [uv](https://docs.astral.sh/uv/)
+- [Blood](https://github.com/anomalyco/blood) `0.0.30`
+- Clang 16+
 - A Beatport account
 
 ## Setup
@@ -36,7 +36,7 @@ Vorbis comments for FLAC, and MP4 atoms for M4A.
 ```bash
 git clone https://github.com/ccombe/beatport-collector.git
 cd beatport-collector
-uv sync
+blood build -o dist/beatport-collector
 ```
 
 Copy `.env.example` to `.env` and fill in your Beatport username and password:
@@ -394,11 +394,17 @@ can inherit the genre of the vinyl it appeared on.
 ## Development
 
 ```bash
-uv run pytest                                  # tests
-uv run --group dev ruff check src/ tests/
-uv run --group dev ruff format src/ tests/
-uv run --group dev ty check src/ tests/
+blood check                                # typecheck, ownership, and effects
+blood lint                                 # soundness and style lints
+blood test                                 # unit, fixture, and parity tests
+blood build -o dist/beatport-collector     # standalone native binary
 ```
+
+`fixtures/discogs/*.json` are golden fixtures captured from the live Discogs API
+and verified directly by `src/core_tests.blood`.
+
+See [docs/adr/0001-blood-language-migration.md](docs/adr/0001-blood-language-migration.md)
+for the Blood architecture, pure-Blood audio tagger, and migration caveats.
 
 Mutation testing (WSL/Linux only — mutmut needs `fork()`):
 

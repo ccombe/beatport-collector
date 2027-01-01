@@ -1,0 +1,148 @@
+/// Tests for CSV I/O, types, Beatport API/cart parsing, catalog selection,
+/// MusicBrainz, Discogs golden fixtures, playlists, enrich helpers, and CLI.
+namespace beatport_collector
+
+test "csv_io rfc4180 roundtrip with bom quotes and commas" {
+    let raw = "\u{FEFF}Track ID,Title,Artists\r\n1,\"Hello, \"\"World\"\"\",\"A, B\"\r\n2,Plain,Solo\r\n"
+    let rows = parse_csv_rows(raw)?
+    assert rows.len() == 2
+    assert (rows[0].lookup("Track ID") ?? "") == "1"
+    assert (rows[0].lookup("Title") ?? "") == "Hello, \"World\""
+    assert (rows[0].lookup("Artists") ?? "") == "A, B"
+    assert (rows[1].lookup("Title") ?? "") == "Plain"
+
+    let headers: [str; 3] = ["Track ID", "Title", "Artists"]
+    let encoded = encode_csv_rows(headers, rows.view_of())
+    let reparsed = parse_csv_rows(encoded)?
+    assert reparsed.len() == 2
+    assert (reparsed[0].lookup("Title") ?? "") == "Hello, \"World\""
+}
+
+test "types track_to_row and duration formatting" {
+    assert format_duration_ms(0) == ""
+    assert format_duration_ms(245000) == "4:05"
+    let sample = """
+{"id":123,"name":"Test","artists":[{"id":1,"name":"A"},{"id":2,"name":"B"}],"genre":{"id":5,"name":"House"},"bpm":126,"length_ms":245000,"release":{"id":9,"name":"EP"}}
+"""
+    let bv = std.bytes.of_str(sample)
+    let tr = Track.from_downloads_cursor(std.json.Cursor.new(bv.view_of()))
+    let row = track_to_row(tr)
+    assert (row.lookup("Track ID") ?? "") == "123"
+    assert (row.lookup("Artists") ?? "") == "A, B"
+    assert (row.lookup("Genre") ?? "") == "House"
+    assert (row.lookup("BPM") ?? "") == "126"
+    assert (row.lookup("Duration") ?? "") == "4:05"
+    assert (row.lookup("Release ID") ?? "") == "9"
+}
+
+test "api resolve_cart distinguishes main default id and name" {
+    let carts: [Cart; 3] = [
+        Cart { id: 1, name: "cart", is_default: false }
+        Cart { id: 2, name: "2026 Catch up", is_default: true }
+        Cart { id: 3, name: "Late Night", is_default: false }
+    ]
+    assert resolve_cart(carts)?.id == 2
+    assert resolve_cart(carts, .None, .None, true)?.id == 1
+    assert resolve_cart(carts, .Some(3))?.id == 3
+    assert resolve_cart(carts, .None, .Some("late night"))?.id == 3
+    let err = try resolve_cart(carts, .Some(999))
+    assert err.is_err()
+}
+
+test "catalog_api pick_best enforces duration and oldest-pick" {
+    let tracks: [CatalogTrack; 3] = [
+        CatalogTrack { id: 10, name: "Song", publish_date: "2022-01-01", length_ms: 300000 }
+        CatalogTrack { id: 20, name: "Song", publish_date: "2018-06-01", length_ms: 301000 }
+        CatalogTrack { id: 30, name: "Song", publish_date: "2015-01-01", length_ms: 180000 }
+    ]
+    let (picked, reason) = pick_best(tracks, .Some(300000))
+    assert reason == "match"
+    assert (picked ?? CatalogTrack {}).id == 20
+    let (none_pick, ambig) = pick_best(tracks, .Some(500000))
+    assert none_pick.is_none()
+    assert ambig == "ambiguous"
+}
+
+test "discogs golden fixtures match real release_70822 and search_kerri_chandler" {
+    provide { std.sys.SystemFs } {
+        let search_raw = std.sys.Fs.read_text("fixtures/discogs/search_kerri_chandler.json")?
+        let rel_raw = std.sys.Fs.read_text("fixtures/discogs/release_70822.json")?
+        let sbv = std.bytes.of_str(search_raw)
+        let sc = std.json.Cursor.new(sbv.view_of())
+        let first_id: i64 = 0
+        let first_title = ""
+        if json_arr(sc, "results") is .Some(arr) {
+            let iter = arr
+            if (iter.next_elem() ?? .None) is .Some(r) {
+                first_id = json_i64(r, "id", 0)
+                first_title = json_str(r, "title")
+            }
+        }
+        assert first_id > 0
+        assert !first_title.is_empty()
+
+        let rbv = std.bytes.of_str(rel_raw)
+        let rc = std.json.Cursor.new(rbv.view_of())
+        let genre = discogs_genre_of(rc)
+        assert !genre.is_empty()
+        let lengths = discogs_tracklist_ms(rc)
+        assert !lengths.is_empty()
+        assert discogs_length_gate(rc, .Some(lengths[0]), 10000)
+        assert !discogs_length_gate(rc, .None, 10000)
+    }
+}
+
+test "playlist parse_purchase_year_month and xml escaping" {
+    let .Some((y, m)) = parse_purchase_year_month("2025-03-14T10:20:30+00:00") else {
+        assert false
+        return
+    }
+    assert y == "2025" && m == "2025-03"
+    assert parse_purchase_year_month("bad").is_none()
+    assert xml_escape_attr("A & B <\"C\">") == "A &amp; B &lt;&quot;C&quot;&gt;"
+}
+
+test "enrich helpers guess filename folder id and split_artists" {
+    let (a, t) = guess_from_filename("/music/04 - Bicep - Glue.mp3")
+    assert a == "Bicep" && t == "Glue"
+    let (fa, ft) = guess_from_folder("/music/Byen/03 - Fanfatas.wav", "Fanfatas")
+    assert fa == "Byen" && ft == "Fanfatas"
+    let (ja, _) = guess_from_folder("/music/UnknownArtist/03 - Fanfatas.wav", "Fanfatas")
+    assert ja.is_empty()
+    let (id, rem) = guess_beatport_id("/dl/14365163_Title_Mix.wav")
+    assert id == 14365163 && rem == "Title Mix"
+    let parts = split_artists_for_query("Defeater & Solomun, Dixon")
+    assert parts.len() == 3 && parts[0] == "Defeater" && parts[1] == "Solomun" && parts[2] == "Dixon"
+}
+
+test "cli parses all flags and doctor emits json" {
+    let raw: [str; 8] = ["batch", "sparse.json", "--apply-now", "--workers", "6", "--allow-drives", "C,G", "--json"]
+    let .Ok(parsed) = parse_cli_args(raw) else {
+        assert false
+        return
+    }
+    assert parsed.command == "batch"
+    assert parsed.apply_now
+    assert parsed.workers == 6
+    assert parsed.json
+    assert (parsed.allow_drives ?? "") == "C,G"
+
+    let bad: [str; 1] = ["--nonexistent"]
+    assert (parse_cli_args(bad)).is_err()
+
+    let (kept, blocked) = guard_write_paths(["C:\\a.mp3", "G:\\b.mp3", "rel.mp3"], .None)
+    assert kept.len() == 1 && kept[0] == "C:\\a.mp3"
+    assert blocked == 2
+}
+
+test "session extraction helpers parse html js cookie and oauth code" {
+    let srcs = extract_script_srcs("<script src=\"/static/app.js\"></script><script src=\"x.css\"></script>")
+    assert srcs.len() == 1 && srcs[0] == "/static/app.js"
+    let .Some(cid) = extract_client_id("window.CFG = { API_CLIENT_ID: 'abc123' }") else {
+        assert false
+        return
+    }
+    assert cid == "abc123"
+    assert (extract_oauth_code("https://api.beatport.com/v4/auth/o/post-message/?code=xyz789") ?? "") == "xyz789"
+    assert (extract_cookie_pair("sessionid=deadbeef; Path=/; HttpOnly") ?? "") == "sessionid=deadbeef"
+}

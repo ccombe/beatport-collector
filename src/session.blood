@@ -1,0 +1,193 @@
+/// OAuth authentication for Beatport API v4 using direct HTTP requests.
+namespace beatport_collector
+
+/// OAuth token payload returned by Beatport `/auth/o/token/`.
+@derive(Show)
+pub struct BeatportToken {
+    pub access_token: str = ""
+    pub expires_at: f64 = 0.0
+    pub refresh_token: str = ""
+}
+
+pub fn BeatportToken.is_expired(t: BeatportToken, now_epoch_secs: f64) -> bool {
+    now_epoch_secs + 30.0 >= t.expires_at
+}
+
+pub fn BeatportToken.from_json(raw: str, now_epoch_secs: f64) -> BeatportToken fails { ApiError } {
+    let bv = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bv.view_of())
+    let .Some(access) = json_opt_str(c, "access_token") else {
+        fail ApiError { message: "OAuth token response missing access_token" }
+    }
+    let expires_in = json_f64(c, "expires_in", 3600.0)
+    let expires_at = json_f64(c, "expires_at", now_epoch_secs + expires_in)
+    BeatportToken {
+        access_token: access
+        expires_at
+        refresh_token: json_str(c, "refresh_token")
+    }
+}
+
+/// Extracts `src="...js"` attributes from Beatport's `/v4/docs/` HTML.
+pub fn extract_script_srcs(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < html.len() {
+        let s = html.find_from("<script", pos) catch { NotFound { .. } => break }
+        let tag_end = html.find_from(">", s) catch { NotFound { .. } => break }
+        let tag = html[s..tag_end]
+        if (try tag.find("src=\"")) is .Ok(src_off) {
+            let val_start = src_off + 5
+            if (try tag.find_from("\"", val_start)) is .Ok(val_end) {
+                let src = tag[val_start..val_end].clone()
+                if src.ends_with(".js") { out.push(move src) }
+            }
+        }
+        pos = tag_end + 1
+    }
+    out
+}
+
+/// Extracts `API_CLIENT_ID: '...'` from a Beatport docs JS bundle.
+pub fn extract_client_id(js: str) -> Option<str> {
+    let marker = "API_CLIENT_ID:"
+    let pos = js.find(marker) catch { NotFound { .. } => return .None }
+    let i = pos + marker.len()
+    while i < js.len() && (js.byte(i) == ' ' || js.byte(i) == '\t') { i += 1 }
+    if i >= js.len() || js.byte(i) != '\'' { return .None }
+    let start = i + 1
+    let end = js.find_from("'", start) catch { NotFound { .. } => return .None }
+    .Some(js[start..end].clone())
+}
+
+/// Extracts `?code=...` from an OAuth redirect `Location` header.
+pub fn extract_oauth_code(location: str) -> Option<str> {
+    let q = location.find("?") catch { NotFound { .. } => return .None }
+    let query = location[(q + 1)..location.len()].clone()
+    for part in query.split("&") {
+        if part.starts_with("code=") {
+            return .Some(part[5..part.len()].clone())
+        }
+    }
+    .None
+}
+
+/// Extracts the `name=value` prefix from a `Set-Cookie` header.
+pub fn extract_cookie_pair(set_cookie: str) -> Option<str> {
+    let end = match (try set_cookie.find(";")) {
+        .Ok(pos) => pos
+        .Err(_) => set_cookie.len()
+    }
+    let pair = set_cookie[0..end].trim()
+    if pair.contains("=") { .Some(pair) } else { .None }
+}
+
+/// Scrapes `API_CLIENT_ID` from Beatport's `/v4/docs/` JS bundles.
+pub fn fetch_client_id() -> str needs { http.Client } fails { ApiError } {
+    let docs_resp = http.Client.get("$API_BASE/docs/") catch {
+        e => fail ApiError { message: "Failed to fetch Beatport docs page: ${e.describe()}" }
+    }
+    if docs_resp.status < 200u16 || docs_resp.status >= 300u16 {
+        fail ApiError { status: docs_resp.status, message: "Beatport docs returned HTTP ${docs_resp.status}" }
+    }
+    let html = std.text.from_utf8(docs_resp.body) catch {
+        std.Malformed { .. } => fail ApiError { message: "Invalid UTF-8 in Beatport docs page" }
+    }
+    for src in extract_script_srcs(html) {
+        let url = if src.starts_with("http") { src } else { "$API_BASE_DOCS$src" }
+        let r = http.Client.get(url) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => continue }
+        if r.status < 200u16 || r.status >= 300u16 { continue }
+        let js = std.text.from_utf8(r.body) catch { std.Malformed { .. } => continue }
+        if extract_client_id(js) is .Some(cid) {
+            return cid
+        }
+    }
+    fail ApiError { message: "Could not find API_CLIENT_ID in Beatport docs scripts" }
+}
+
+@derive(std.Json)
+priv struct LoginPayload {
+    username: str
+    password: str
+}
+
+/// Performs the Beatport API v4 OAuth authorization_code flow.
+pub fn oauth_login(
+    username: str,
+    password: str,
+    client_id_override: Option<str> = .None,
+) -> BeatportToken needs { http.Client, std.sys.Clock } fails { ApiError } {
+    let client_id = match client_id_override {
+        .Some(cid) if !cid.is_empty() => cid.clone()
+        _ => fetch_client_id()?
+    }
+    // Step 1: POST credentials to /auth/login/
+    let login_req = http.ClientRequest.post("$API_BASE/auth/login/")
+        .with_json_body(std.json.encode(LoginPayload {
+            username: username.clone()
+            password: password.clone()
+        }))
+    let login_resp = http.Client.execute(login_req) catch {
+        e => fail ApiError { message: "Beatport login request failed: ${e.describe()}" }
+    }
+    if login_resp.status < 200u16 || login_resp.status >= 300u16 {
+        fail ApiError { status: login_resp.status, message: "Beatport login failed with HTTP ${login_resp.status}" }
+    }
+    let cookie_hdr = match login_resp.header("Set-Cookie") {
+        .Some(sc) => extract_cookie_pair(sc) ?? ""
+        .None => ""
+    }
+    let login_body = std.text.from_utf8(login_resp.body) catch {
+        std.Malformed { .. } => fail ApiError { message: "Invalid UTF-8 in login response" }
+    }
+    let bv = std.bytes.of_str(login_body)
+    let lc = std.json.Cursor.new(bv.view_of())
+    if json_opt_str(lc, "username").is_none() {
+        fail ApiError { message: "Beatport login failed: missing username in response" }
+    }
+
+    // Step 2: GET /auth/o/authorize/ (caller's client should keep max_redirects = 0 when live)
+    let enc_redirect = percent_encode(REDIRECT_URI, false, false)
+    let enc_cid = percent_encode(client_id, false, false)
+    let auth_url = "$API_BASE/auth/o/authorize/?response_type=code&client_id=$enc_cid&redirect_uri=$enc_redirect"
+    let auth_req = http.ClientRequest.get(auth_url)
+    if !cookie_hdr.is_empty() {
+        auth_req = auth_req.with_header("Cookie", cookie_hdr) catch {
+            e => fail ApiError { message: "Invalid Cookie header: $e" }
+        }
+    }
+    let auth_resp = http.Client.execute(auth_req) catch {
+        e => fail ApiError { message: "Beatport authorize failed: ${e.describe()}" }
+    }
+    let auth_body = std.text.from_utf8(auth_resp.body) ?? ""
+    if auth_body.contains("invalid_request") {
+        fail ApiError { message: "Beatport OAuth error: $auth_body" }
+    }
+    let loc = match auth_resp.header("Location") {
+        .Some(l) => l
+        .None => auth_resp.url.clone()
+    }
+    let .Some(code) = extract_oauth_code(loc) else {
+        fail ApiError { status: auth_resp.status, message: "No authorization code in redirect: $loc" }
+    }
+
+    // Step 3: POST /auth/o/token/ to exchange authorization code for bearer token.
+    let enc_code = percent_encode(code, false, false)
+    let tok_url = "$API_BASE/auth/o/token/?code=$enc_code&grant_type=authorization_code&redirect_uri=$enc_redirect&client_id=$enc_cid"
+    let tok_resp = http.Client.execute(http.ClientRequest.post(tok_url)) catch {
+        e => fail ApiError { message: "Beatport token exchange failed: ${e.describe()}" }
+    }
+    if tok_resp.status < 200u16 || tok_resp.status >= 300u16 {
+        fail ApiError { status: tok_resp.status, message: "Beatport token exchange HTTP ${tok_resp.status}" }
+    }
+    let tok_body = std.text.from_utf8(tok_resp.body) catch {
+        std.Malformed { .. } => fail ApiError { message: "Invalid UTF-8 in token response" }
+    }
+    let now_secs = std.sys.Clock.now().to_f64() / 1_000_000_000.0
+    BeatportToken.from_json(tok_body, now_secs)?
+}
+
+/// Verifies a token by calling `/v4/my/account`.
+pub fn get_my_account(token: BeatportToken) -> str needs { http.Client, std.sys.Clock } fails { ApiError } {
+    beatport_get_text("$API_BASE/my/account", token.access_token)?
+}

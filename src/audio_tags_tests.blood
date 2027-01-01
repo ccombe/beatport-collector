@@ -1,0 +1,290 @@
+/// Tests for the pure-Blood audio container tag engine (ID3v2, WAV, AIFF, FLAC, M4A),
+/// junk detection, and verify-replace safety protocol.
+namespace beatport_collector
+
+priv fn build_minimal_wav(byte_rate: u32, data_bytes: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let total_chunks = 4 + (8 + 16) + (8 + data_bytes.to_u64())
+    out.push_str("RIFF")
+    out.push_u32_le(total_chunks.to_u32())
+    out.push_str("WAVE")
+    // fmt chunk
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(2u16)
+    out.push_u32_le(44100u32)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(4u16)
+    out.push_u16_le(16u16)
+    // data chunk
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+    for _ in 0..data_bytes { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_minimal_aiff(frames: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("FORM")
+    out.push_u32_be(30u32)
+    out.push_str("AIFF")
+    out.push_str("COMM")
+    out.push_u32_be(18u32)
+    out.push_u16_be(2u16)
+    out.push_u32_be(frames)
+    out.push_u16_be(16u16)
+    // IEEE-754 80-bit extended representation of 44100.0 Hz: 400E AC44 000000000000
+    let sr80: [u8; 10] = [0x40u8, 0x0Eu8, 0xACu8, 0x44u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    out.push_bytes(sr80)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_minimal_flac(sample_rate: u32, total_samples: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("fLaC")
+    // STREAMINFO block (type 0, last=true, length=34)
+    out.push_byte(0x80u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(34u8)
+    for _ in 0..10u64 { out.push_byte(0u8) }
+    // Bytes 10..18: 20-bit sample_rate, 3-bit channels-1, 5-bit bps-1, 36-bit total_samples
+    let sr = sample_rate.to_u64()
+    out.push_byte(((sr >> 12) & 0xFFu64).to_u8())
+    out.push_byte(((sr >> 4) & 0xFFu64).to_u8())
+    out.push_byte((((sr & 0x0Fu64) << 4) | 0x02u64).to_u8())
+    out.push_byte((0xF0u64 | ((total_samples >> 32) & 0x0Fu64)).to_u8())
+    out.push_byte(((total_samples >> 24) & 0xFFu64).to_u8())
+    out.push_byte(((total_samples >> 16) & 0xFFu64).to_u8())
+    out.push_byte(((total_samples >> 8) & 0xFFu64).to_u8())
+    out.push_byte((total_samples & 0xFFu64).to_u8())
+    // 16-byte MD5 placeholder
+    for _ in 0..16u64 { out.push_byte(0u8) }
+    // Fake audio frame payload
+    out.push_bytes([0xFFu8, 0xF8u8, 0x01u8, 0x02u8])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_minimal_mp4(timescale: u32, duration: u32) -> Vec<u8> {
+    let ftyp_body = std.bytes.Bytes.new()
+    ftyp_body.push_str("M4A ")
+    ftyp_body.push_u32_be(0u32)
+    let ftyp = std.bytes.Bytes.new()
+    ftyp.push_u32_be((8 + ftyp_body.len()).to_u32())
+    ftyp.push_str("ftyp")
+    ftyp.push_bytes(ftyp_body.view_of())
+
+    let mvhd_body = std.bytes.Bytes.new()
+    mvhd_body.push_u32_be(0u32)
+    mvhd_body.push_u32_be(0u32)
+    mvhd_body.push_u32_be(0u32)
+    mvhd_body.push_u32_be(timescale)
+    mvhd_body.push_u32_be(duration)
+    for _ in 0..80u64 { mvhd_body.push_byte(0u8) }
+    let mvhd = std.bytes.Bytes.new()
+    mvhd.push_u32_be((8 + mvhd_body.len()).to_u32())
+    mvhd.push_str("mvhd")
+    mvhd.push_bytes(mvhd_body.view_of())
+
+    let mdat_payload = std.bytes.of_str("AUDIO_PAYLOAD_123456")
+    let initial_moov_len: u32 = (8 + mvhd.len() + 8 + 8 + 8 + 8 + 8 + 12).to_u32()
+    let initial_mdat_data_off: u32 = (ftyp.len() + initial_moov_len.to_u64() + 8).to_u32()
+
+    let stco_body = std.bytes.Bytes.new()
+    stco_body.push_u32_be(0u32)
+    stco_body.push_u32_be(1u32)
+    stco_body.push_u32_be(initial_mdat_data_off)
+
+    let stbl = std.bytes.Bytes.new()
+    stbl.push_u32_be((8 + 8 + stco_body.len()).to_u32())
+    stbl.push_str("stbl")
+    stbl.push_u32_be((8 + stco_body.len()).to_u32())
+    stbl.push_str("stco")
+    stbl.push_bytes(stco_body.view_of())
+
+    let minf = std.bytes.Bytes.new()
+    minf.push_u32_be((8 + stbl.len()).to_u32())
+    minf.push_str("minf")
+    minf.push_bytes(stbl.view_of())
+
+    let mdia = std.bytes.Bytes.new()
+    mdia.push_u32_be((8 + minf.len()).to_u32())
+    mdia.push_str("mdia")
+    mdia.push_bytes(minf.view_of())
+
+    let trak = std.bytes.Bytes.new()
+    trak.push_u32_be((8 + mdia.len()).to_u32())
+    trak.push_str("trak")
+    trak.push_bytes(mdia.view_of())
+
+    let moov = std.bytes.Bytes.new()
+    moov.push_u32_be((8 + mvhd.len() + trak.len()).to_u32())
+    moov.push_str("moov")
+    moov.push_bytes(mvhd.view_of())
+    moov.push_bytes(trak.view_of())
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(ftyp.view_of())
+    out.push_bytes(moov.view_of())
+    out.push_u32_be((8 + mdat_payload.len()).to_u32())
+    out.push_str("mdat")
+    out.push_bytes(mdat_payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "audio_tags id3v2.3 and v2.4 roundtrip with unicode and apic" {
+    let tag = Id3Tag {}
+    tag.set_text("TPE1", "RÜFÜS DU SOL", 3u8)
+    tag.set_text("TIT2", "Innerbloom", 3u8)
+    tag.set_text("TCON", "Melodic House & Techno", 3u8)
+    tag.set_txxx("BEATPORT_ENRICHED", "1", 3u8)
+    tag.add_apic([0xFFu8, 0xD8u8, 0xFFu8], "image/jpeg", "Cover", 3u8, true, 3u8)
+
+    let encoded = encode_id3_bytes(tag, 3u8)
+    let (parsed, consumed) = parse_id3_bytes(encoded.view_of())
+    assert consumed == encoded.len()
+    assert parsed.version == 3u8
+    assert parsed.get_text("TPE1") == "RÜFÜS DU SOL"
+    assert parsed.get_text("TIT2") == "Innerbloom"
+    assert parsed.get_text("TCON") == "Melodic House & Techno"
+    assert parsed.apic_count() == 1
+    assert parsed.frame_ids().contains("TXXX:BEATPORT_ENRICHED")
+    assert parsed.frame_ids().contains("APIC:Cover")
+}
+
+test "audio_tags wav keeps RIFF header intact and computes duration" {
+    let wav = build_minimal_wav(176400u32, 352800u32)
+    let dur = audio_duration_from_bytes(".wav", wav.view_of()) ?? 0.0
+    assert dur > 1.9 && dur < 2.1
+
+    let tag = Id3Tag {}
+    tag.set_text("TIT2", "Chunk Test", 3u8)
+    let id3 = encode_id3_bytes(tag, 3u8)
+    let written = write_wav_id3(wav.view_of(), id3.view_of())?
+    // Must still start with RIFF, never ID3.
+    assert written[0] == 'R' && written[1] == 'I' && written[2] == 'F' && written[3] == 'F'
+    let (read_back, found) = read_wav_id3(written.view_of())?
+    assert found
+    assert read_back.get_text("TIT2") == "Chunk Test"
+}
+
+test "audio_tags aiff keeps FORM header intact and computes IEEE-80 duration" {
+    let aiff = build_minimal_aiff(88200u32)
+    let dur = audio_duration_from_bytes(".aiff", aiff.view_of()) ?? 0.0
+    assert dur > 1.9 && dur < 2.1
+
+    let tag = Id3Tag {}
+    tag.set_text("TPE1", "Kerri Chandler", 3u8)
+    let id3 = encode_id3_bytes(tag, 3u8)
+    let written = write_aiff_id3(aiff.view_of(), id3.view_of())?
+    assert written[0] == 'F' && written[1] == 'O' && written[2] == 'R' && written[3] == 'M'
+    let (read_back, found) = read_aiff_id3(written.view_of())?
+    assert found
+    assert read_back.get_text("TPE1") == "Kerri Chandler"
+}
+
+test "audio_tags flac roundtrips vorbis comments picture and duration" {
+    let flac = build_minimal_flac(44100u32, 441000u64)
+    let meta = read_flac_meta(flac.view_of())?
+    let dur = meta.duration_secs ?? 0.0
+    assert dur > 9.9 && dur < 10.1
+
+    meta.comments.push(("artist", "Bicep"))
+    meta.comments.push(("organization", "Ninja Tune"))
+    meta.pictures.push(AudioPicture { pic_type: 3u8, mime: "image/png", desc: "Cover", data: [1u8, 2u8, 3u8] })
+    let written = write_flac_meta(flac.view_of(), meta)?
+    let re = read_flac_meta(written.view_of())?
+    assert re.comments.len() == 2
+    assert re.pictures.len() == 1
+    assert re.pictures[0].mime == "image/png"
+    // Audio frames at tail preserved verbatim.
+    let n = written.len()
+    assert written[n - 4] == 0xFFu8 && written[n - 3] == 0xF8u8 && written[n - 2] == 0x01u8 && written[n - 1] == 0x02u8
+}
+
+test "audio_tags mp4 roundtrips atoms covr and shifts stco when moov grows" {
+    let mp4 = build_minimal_mp4(1000u32, 185000u32)
+    let meta = read_mp4_meta(mp4.view_of())?
+    let dur = meta.duration_secs ?? 0.0
+    assert dur > 184.9 && dur < 185.1
+
+    meta.set_atom("\u{00A9}nam", mp4_atom_fourcc("title"), make_mp4_text_atom(mp4_atom_fourcc("title"), "Atmosphere"))
+    meta.set_atom("tmpo", ['t', 'm', 'p', 'o'], make_mp4_tmpo_atom(128u16))
+    meta.set_atom("----:com.apple.iTunes:LABEL", ['-', '-', '-', '-'], make_mp4_freeform_atom("com.apple.iTunes", "LABEL", "Madhouse"))
+    let written = write_mp4_meta(mp4.view_of(), meta)?
+    let re = read_mp4_meta(written.view_of())?
+    assert re.first_text("\u{00A9}nam") == "Atmosphere"
+    assert re.first_text("tmpo") == "128"
+    assert re.first_text("----:com.apple.iTunes:LABEL") == "Madhouse"
+    // Verify stco now points straight at "AUDIO_PAYLOAD_123456" inside mdat.
+    let mdat_idx = 0u64
+    for i in 0..(written.len() - 12) {
+        if written[i] == 'A' && written[i + 1] == 'U' && written[i + 2] == 'D' && written[i + 3] == 'I' {
+            mdat_idx = i
+            break
+        }
+    }
+    let stco_off: u64 = 0
+    for i in 0..(written.len() - 16) {
+        if written[i] == 's' && written[i + 1] == 't' && written[i + 2] == 'c' && written[i + 3] == 'o' {
+            stco_off = (written[i + 12].to_u64() << 24)
+                | (written[i + 13].to_u64() << 16)
+                | (written[i + 14].to_u64() << 8)
+                | written[i + 15].to_u64()
+            break
+        }
+    }
+    assert mdat_idx > 0
+    assert stco_off == mdat_idx
+}
+
+test "backends junk value detection" {
+    let (j1, r1) = is_junk_value("Track myfreemp3.vip")
+    assert j1 && r1 == "promo-domain:myfreemp3.vip"
+    let (j2, r2) = is_junk_value("Visit example.com")
+    assert j2 && r2 == "url"
+    let (j3, r3) = is_junk_value("Eastern Storm (Original Mix) 128")
+    assert j3 && r3 == "trailing-bpm"
+    let (j4, r4) = is_junk_value("Song (Extended Mix) (Extended Mix)")
+    assert j4 && r4 == "doubled-mix"
+    let (j5, _) = is_junk_value("Innerbloom (Original Mix)")
+    assert !j5
+    assert keep_existing("Valid Genre", false)
+    assert !keep_existing("Valid Genre", true)
+    assert !keep_existing("myfreemp3.vip", false)
+}
+
+test "tagger verify_replace additive write on MemFs wav" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let path = "/lib/track.wav"
+        std.sys.Fs.make_dir_all("/lib")?
+        std.sys.Fs.write(path, build_minimal_wav(176400u32, 352800u32))?
+        let init_updates: Map<str, str> = Map.new()
+        init_updates.insert("artist", "Original Artist")
+        init_updates.insert("title", "Original Title")
+        backend_write_updates(.Id3, path, init_updates, true)?
+
+        let bp: Map<str, str> = Map.new()
+        bp.insert("artist", "Different Artist")
+        bp.insert("genre", "Deep House")
+        bp.insert("date", "2024-05-10")
+        bp.insert("album", "Midnight EP")
+        let plan = plan_updates(path, bp)
+        assert !plan.updates.contains("artist")
+        assert (plan.updates.lookup("genre") ?? "") == "Deep House"
+
+        let dry = apply_plan(plan, true)
+        assert dry.dry_run
+        assert (current_tags(path).lookup("genre") ?? "").is_empty()
+
+        let report = apply_plan(plan, false)
+        assert report.verified
+        assert report.error.is_empty()
+        let after = current_tags(path)
+        assert (after.lookup("artist") ?? "") == "Original Artist"
+        assert (after.lookup("genre") ?? "") == "Deep House"
+        assert (after.lookup("date") ?? "") == "2024-05-10"
+        assert (after.lookup("album") ?? "") == "Midnight EP"
+    }
+}

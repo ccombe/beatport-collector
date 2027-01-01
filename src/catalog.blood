@@ -1,0 +1,368 @@
+/// SQLite-backed music file catalog (`bsqlite`) with 13-strategy matching.
+///
+/// Matches the exact schema and strategy priority order of the in-memory
+/// matcher in `scanner.blood`. Both share `matching.blood` so outcomes agree.
+namespace beatport_collector
+
+/// Error raised by catalog build/match operations.
+@derive(Show)
+pub struct CatalogError {
+    pub message: str
+}
+
+/// Formats seconds as `M:SS`.
+pub fn format_duration_secs(seconds: f64) -> str {
+    let total = if seconds < 0.0 { 0u64 } else { seconds.to_u64() }
+    let m = total / 60
+    let s = total % 60
+    if s < 10 { "$m:0$s" } else { "$m:$s" }
+}
+
+priv fn ext_in_set(ext: str, exts: Set<str>) -> bool {
+    exts.contains(ext)
+}
+
+/// Builds a `Set<str>` from `DEFAULT_EXTENSIONS`.
+pub fn default_extensions_set() -> Set<str> {
+    let s: Set<str> = Set.new()
+    for e in DEFAULT_EXTENSIONS {
+        let _ = s.insert(e.clone())
+    }
+    s
+}
+
+/// Recursively collects all files under `directory` matching `extensions`.
+pub fn find_music_files(directory: str, extensions: Set<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let stack: Vec<str> = [directory.clone()]
+    while !stack.is_empty() {
+        let dir = stack.pop() catch { NotFound { .. } => break }
+        let entries = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => continue
+        }
+        for e in entries {
+            let full = path_join(dir, e.name)
+            if e.kind is .Dir {
+                stack.push(move full)
+            } else if ext_in_set(path_ext_lower(e.name), extensions) {
+                out.push(move full)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Reads a local audio file and returns a catalog row map matching `CATALOG_FIELDS`.
+pub fn file_to_catalog_row(filepath: str) -> Map<str, str> needs { std.sys.Fs } {
+    let (tags, dur) = read_file_catalog_tags(filepath)
+    let size = match (try std.sys.Fs.stat(filepath)) {
+        .Ok(st) => st.len
+        .Err(_) => 0u64
+    }
+    let m: Map<str, str> = Map.new()
+    m.insert(FILE_PATH_FIELD.clone(), filepath.clone())
+    m.insert("Artist", tags.lookup("artist") ?? "")
+    m.insert("Album Artist", tags.lookup("album_artist") ?? "")
+    m.insert("Title", tags.lookup("title") ?? "")
+    m.insert("Album", tags.lookup("album") ?? "")
+    m.insert("ISRC", tags.lookup("isrc") ?? "")
+    m.insert("Track Number", tags.lookup("tracknumber") ?? "")
+    m.insert("Genre", tags.lookup("genre") ?? "")
+    m.insert("Date", tags.lookup("date") ?? "")
+    m.insert("Duration", format_duration_secs(dur))
+    m.insert("File Size", "$size")
+    m
+}
+
+priv const ALBUM_SUBSTRING_SQL: str = "SELECT file_path, artist, clean_title FROM tracks WHERE (normalized_album = ? OR ? LIKE '%' || normalized_album || '%' OR normalized_album LIKE '%' || ? || '%')"
+
+priv fn val_to_str(v: Option<view bsqlite.OwnedVal>) -> str {
+    let .Some(cell) = v else { return "" }
+    cell.as_str() ?? ""
+}
+
+priv fn val_to_i64(v: Option<view bsqlite.OwnedVal>) -> i64 {
+    let .Some(cell) = v else { return 0 }
+    cell.as_i64() ?? 0
+}
+
+/// Initializes the SQLite catalog schema and indexes.
+pub fn catalog_init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS tracks (
+            id                INTEGER PRIMARY KEY,
+            file_path         TEXT NOT NULL UNIQUE,
+            artist            TEXT DEFAULT '',
+            album_artist      TEXT DEFAULT '',
+            title             TEXT DEFAULT '',
+            album             TEXT DEFAULT '',
+            isrc              TEXT DEFAULT '',
+            track_number      TEXT DEFAULT '',
+            genre             TEXT DEFAULT '',
+            date              TEXT DEFAULT '',
+            duration          TEXT DEFAULT '',
+            file_size         INTEGER DEFAULT 0,
+            normalized_artist TEXT DEFAULT '',
+            normalized_album  TEXT DEFAULT '',
+            clean_title       TEXT DEFAULT ''
+        )
+    """)?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_isrc ON tracks(isrc)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_album_title ON tracks(normalized_album, clean_title)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_artist_title ON tracks(normalized_artist, clean_title)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_clean_title ON tracks(clean_title)")?
+}
+
+/// Inserts one catalog row (`INSERT OR IGNORE`).
+pub fn catalog_insert_row(mut db: bsqlite.Database, row: Map<str, str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let fp = row.lookup(FILE_PATH_FIELD) ?? ""
+    let artist = row.lookup("Artist") ?? ""
+    let album_artist = row.lookup("Album Artist") ?? ""
+    let title = row.lookup("Title") ?? ""
+    let album = row.lookup("Album") ?? ""
+    let isrc = row.lookup("ISRC") ?? ""
+    let track_num = row.lookup("Track Number") ?? ""
+    let genre = row.lookup("Genre") ?? ""
+    let date = row.lookup("Date") ?? ""
+    let dur = row.lookup("Duration") ?? ""
+    let fsize = std.num.parse_i64(row.lookup("File Size") ?? "0") ?? 0
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(fp)
+        bsqlite.OwnedVal.text(artist)
+        bsqlite.OwnedVal.text(album_artist)
+        bsqlite.OwnedVal.text(title)
+        bsqlite.OwnedVal.text(album)
+        bsqlite.OwnedVal.text(isrc)
+        bsqlite.OwnedVal.text(track_num)
+        bsqlite.OwnedVal.text(genre)
+        bsqlite.OwnedVal.text(date)
+        bsqlite.OwnedVal.text(dur)
+        bsqlite.OwnedVal.Int(fsize)
+        bsqlite.OwnedVal.text(norm_artist(artist))
+        bsqlite.OwnedVal.text(normalize(album))
+        bsqlite.OwnedVal.text(clean_title(title))
+    ]
+    let _ = db.exec_params(
+        """
+        INSERT OR IGNORE INTO tracks
+            (file_path, artist, album_artist, title, album, isrc,
+             track_number, genre, date, duration, file_size,
+             normalized_artist, normalized_album, clean_title)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        params.view_of(),
+    )?
+}
+
+/// Returns `(total_tracks, tracks_with_isrc)`.
+pub fn catalog_stats(mut db: bsqlite.Database) -> (i64, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs1 = db.query("SELECT COUNT(*) FROM tracks")?
+    let rs2 = db.query("SELECT COUNT(*) FROM tracks WHERE isrc != ''")?
+    (val_to_i64(rs1.cell(0, 0)), val_to_i64(rs2.cell(0, 0)))
+}
+
+priv fn db_one(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Option<str> needs { std.sys.Fs } {
+    let rs = db.query_params(sql, params) catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => return .None
+    }
+    if rs.is_empty() { return .None }
+    let fp = val_to_str(rs.cell(0, 0))
+    if fp.is_empty() { .None } else { .Some(fp) }
+}
+
+priv fn db_first_overlapping(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+    q: MatchQuery,
+    mode: u8,
+    threshold: u64,
+) -> Option<str> needs { std.sys.Fs } {
+    let rs = db.query_params(sql, params) catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => return .None
+    }
+    for r in 0..rs.len() {
+        let fp = val_to_str(rs.cell(r, 0))
+        let row_artist = val_to_str(rs.cell(r, 1))
+        let row_clean = val_to_str(rs.cell(r, 2))
+        let extra_ok = match mode {
+            // 0: no extra filter
+            0u8 => true
+            // 1: prefix either way
+            1u8 => row_clean.starts_with(q.clean) || q.clean.starts_with(row_clean)
+            // 2: Levenshtein fuzzy title
+            2u8 => {
+                if row_clean.is_empty() {
+                    false
+                } else {
+                    let ldiff = if row_clean.len() >= q.clean.len() {
+                        row_clean.len() - q.clean.len()
+                    } else {
+                        q.clean.len() - row_clean.len()
+                    }
+                    ldiff <= threshold && levenshtein(q.clean, row_clean) <= threshold
+                }
+            }
+            // 3: contains either way
+            _ => !row_clean.is_empty() && (q.clean.contains(row_clean) || row_clean.contains(q.clean))
+        }
+        if !extra_ok { continue }
+        if artists_overlap(q.artists, artist_set(row_artist)) {
+            return .Some(fp)
+        }
+    }
+    .None
+}
+
+priv fn album_args(q: MatchQuery) -> Vec<bsqlite.OwnedVal> {
+    [
+        bsqlite.OwnedVal.text(q.album)
+        bsqlite.OwnedVal.text(q.album)
+        bsqlite.OwnedVal.text(q.album)
+    ]
+}
+
+/// Resolves one purchase row against SQLite `db` using the 13 priority strategies.
+pub fn catalog_match_single(mut db: bsqlite.Database, row: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    let q = MatchQuery.from_row(row)
+    let has_fuzzy = MatchQuery.has_fuzzy_keys(q)
+
+    // 1. ISRC (exact)
+    if !q.isrc.is_empty() {
+        let p: [bsqlite.OwnedVal; 1] = [bsqlite.OwnedVal.text(q.isrc)]
+        if db_one(mut db, "SELECT file_path FROM tracks WHERE isrc = ? LIMIT 1", p) is .Some(h) { return .Some(h) }
+    }
+    // 2. Album + artist overlap + clean title
+    if !q.album.is_empty() && !q.artist.is_empty() && !q.clean.is_empty() {
+        let p: [bsqlite.OwnedVal; 2] = [bsqlite.OwnedVal.text(q.album), bsqlite.OwnedVal.text(q.clean)]
+        if db_first_overlapping(mut db, "SELECT file_path, artist, clean_title FROM tracks WHERE normalized_album = ? AND clean_title = ?", p, q, 0u8, 0) is .Some(h) { return .Some(h) }
+    }
+    // 3. Album + clean title
+    if !q.album.is_empty() && !q.clean.is_empty() {
+        let p: [bsqlite.OwnedVal; 2] = [bsqlite.OwnedVal.text(q.album), bsqlite.OwnedVal.text(q.clean)]
+        if db_one(mut db, "SELECT file_path FROM tracks WHERE normalized_album = ? AND clean_title = ? LIMIT 1", p) is .Some(h) { return .Some(h) }
+    }
+    // 4. Artist (or first artist) + clean title
+    if !q.artist.is_empty() && !q.clean.is_empty() {
+        let artists_try: [str; 2] = [q.artist.clone(), q.first_artist.clone()]
+        for a in artists_try {
+            if a.is_empty() { continue }
+            let p: [bsqlite.OwnedVal; 2] = [bsqlite.OwnedVal.text(a), bsqlite.OwnedVal.text(q.clean)]
+            if db_one(mut db, "SELECT file_path FROM tracks WHERE normalized_artist = ? AND clean_title = ? LIMIT 1", p) is .Some(h) { return .Some(h) }
+        }
+    }
+    // 5. Clean title (any artist)
+    if !q.clean.is_empty() {
+        let p: [bsqlite.OwnedVal; 1] = [bsqlite.OwnedVal.text(q.clean)]
+        if db_one(mut db, "SELECT file_path FROM tracks WHERE clean_title = ? LIMIT 1", p) is .Some(h) { return .Some(h) }
+    }
+    // 6. Album + title prefix
+    if !q.album.is_empty() && !q.clean.is_empty() {
+        let p: [bsqlite.OwnedVal; 2] = [bsqlite.OwnedVal.text(q.album), bsqlite.OwnedVal.text("${q.clean} %")]
+        if db_one(mut db, "SELECT file_path FROM tracks WHERE normalized_album = ? AND clean_title LIKE ? LIMIT 1", p) is .Some(h) { return .Some(h) }
+    }
+    // 7. Artist + title prefix
+    if !q.artist.is_empty() && !q.clean.is_empty() {
+        let p: [bsqlite.OwnedVal; 2] = [bsqlite.OwnedVal.text(q.artist), bsqlite.OwnedVal.text("${q.clean} %")]
+        if db_one(mut db, "SELECT file_path FROM tracks WHERE normalized_artist = ? AND clean_title LIKE ? LIMIT 1", p) is .Some(h) { return .Some(h) }
+    }
+    // 8. Condensed title (spaces removed), scoped by album
+    if !q.condensed.is_empty() && q.condensed != q.clean && !q.album.is_empty() {
+        if !q.artist.is_empty() {
+            let p: [bsqlite.OwnedVal; 2] = [bsqlite.OwnedVal.text(q.album), bsqlite.OwnedVal.text(q.condensed)]
+            if db_first_overlapping(mut db, "SELECT file_path, artist, clean_title FROM tracks WHERE normalized_album = ? AND REPLACE(clean_title, ' ', '') = ?", p, q, 0u8, 0) is .Some(h) { return .Some(h) }
+        }
+        let p: [bsqlite.OwnedVal; 2] = [bsqlite.OwnedVal.text(q.album), bsqlite.OwnedVal.text(q.condensed)]
+        if db_one(mut db, "SELECT file_path FROM tracks WHERE normalized_album = ? AND REPLACE(clean_title, ' ', '') = ? LIMIT 1", p) is .Some(h) { return .Some(h) }
+    }
+    // 9. Album substring + exact clean title + artist overlap
+    if has_fuzzy {
+        let p: [bsqlite.OwnedVal; 4] = [
+            bsqlite.OwnedVal.text(q.clean)
+            bsqlite.OwnedVal.text(q.album)
+            bsqlite.OwnedVal.text(q.album)
+            bsqlite.OwnedVal.text(q.album)
+        ]
+        if db_first_overlapping(mut db, "SELECT file_path, artist, clean_title FROM tracks WHERE clean_title = ? AND (normalized_album = ? OR ? LIKE '%' || normalized_album || '%' OR normalized_album LIKE '%' || ? || '%')", p, q, 0u8, 0) is .Some(h) { return .Some(h) }
+    }
+    // 10. Condensed + album substring
+    if !q.condensed.is_empty() && !q.album.is_empty() && q.condensed != q.clean {
+        let p: [bsqlite.OwnedVal; 4] = [
+            bsqlite.OwnedVal.text(q.condensed)
+            bsqlite.OwnedVal.text(q.album)
+            bsqlite.OwnedVal.text(q.album)
+            bsqlite.OwnedVal.text(q.album)
+        ]
+        if db_one(mut db, "SELECT file_path FROM tracks WHERE REPLACE(clean_title, ' ', '') = ? AND (normalized_album = ? OR ? LIKE '%' || normalized_album || '%' OR normalized_album LIKE '%' || ? || '%') LIMIT 1", p) is .Some(h) { return .Some(h) }
+    }
+    // 11. Album substring + title prefix either way + artist overlap
+    if has_fuzzy {
+        let aa = album_args(q)
+        if db_first_overlapping(mut db, ALBUM_SUBSTRING_SQL, aa.view_of(), q, 1u8, 0) is .Some(h) { return .Some(h) }
+    }
+    // 12. Album substring + fuzzy Levenshtein title + artist overlap
+    if has_fuzzy {
+        let threshold = if (q.clean.len() / 5) > 2 { q.clean.len() / 5 } else { 2 }
+        let aa = album_args(q)
+        if db_first_overlapping(mut db, ALBUM_SUBSTRING_SQL, aa.view_of(), q, 2u8, threshold) is .Some(h) { return .Some(h) }
+    }
+    // 13. Album substring + title contains either way + artist overlap
+    if has_fuzzy {
+        let aa = album_args(q)
+        if db_first_overlapping(mut db, ALBUM_SUBSTRING_SQL, aa.view_of(), q, 3u8, 0) is .Some(h) { return .Some(h) }
+    }
+    .None
+}
+
+/// Matches every purchase row against `db`. Returns `(augmented_rows, matched, unmatched)`.
+pub fn catalog_match_all(
+    mut db: bsqlite.Database,
+    purchase_rows: [Map<str, str>],
+) -> (Vec<Map<str, str>>, u64, u64) needs { std.sys.Fs } {
+    let augmented: Vec<Map<str, str>> = []
+    let matched: u64 = 0
+    let unmatched: u64 = 0
+    for row in purchase_rows {
+        let hit = catalog_match_single(mut db, row) ?? ""
+        let out: Map<str, str> = Map.new()
+        for k in row.keys_view() {
+            out.insert(k.clone(), row.lookup(k) ?? "")
+        }
+        out.insert(LOCAL_FILE_PATH_FIELD.clone(), hit.clone())
+        augmented.push(move out)
+        if hit.is_empty() { unmatched += 1 } else { matched += 1 }
+    }
+    (augmented, matched, unmatched)
+}
+
+/// Walks `music_dir`, reads tags, and populates the SQLite catalog DB at `db_path`.
+pub fn build_catalog_db(
+    music_dir: str,
+    db_path: str,
+    extensions: Set<str>,
+) -> (u64, i64, i64) needs { std.sys.Fs } fails { CatalogError, bsqlite.Error } {
+    let files = find_music_files(music_dir, extensions)
+    if files.is_empty() {
+        fail CatalogError { message: "No music files found in $music_dir" }
+    }
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer db.close()
+    catalog_init_schema(mut db)?
+    for fp in files {
+        let row = file_to_catalog_row(fp)
+        catalog_insert_row(mut db, row)?
+    }
+    let (total, with_isrc) = catalog_stats(mut db)?
+    (files.len(), total, with_isrc)
+}

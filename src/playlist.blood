@@ -1,0 +1,204 @@
+/// Generate monthly/yearly `.m3u` playlists and optional Rekordbox XML
+/// grouped by purchase date.
+namespace beatport_collector
+
+/// Error raised when playlist generation fails.
+@derive(Show)
+pub struct PlaylistError {
+    pub message: str
+}
+
+/// Extracts `(year, month)` from ISO-8601 purchase dates (`YYYY-MM-DD...`).
+pub fn parse_purchase_year_month(raw: str) -> Option<(str, str)> {
+    let t = raw.trim()
+    if t.len() < 10 { return .None }
+    if t.byte(4) != '-' || t.byte(7) != '-' { return .None }
+    let y = t[0..4].clone()
+    let m = t[5..7].clone()
+    let d = t[8..10].clone()
+    let _ = std.num.parse_u64(y) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let mn = std.num.parse_u64(m) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let dn = std.num.parse_u64(d) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if mn < 1 || mn > 12 || dn < 1 || dn > 31 { return .None }
+    .Some((y, "$y-$m"))
+}
+
+/// Formats one `#EXTM3U` entry.
+pub fn extm3u_entry(filepath: str, title: str, artists: str) -> str {
+    "#EXTINF:-1,$artists - $title\n$filepath"
+}
+
+/// Escapes text for XML attribute values.
+pub fn xml_escape_attr(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        match b {
+            '&' => out.push_str("&amp;")
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '"' => out.push_str("&quot;")
+            '\'' => out.push_str("&apos;")
+            _ => out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn clone_row(r: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for k in r.keys_view() {
+        out.insert(k.clone(), r.lookup(k) ?? "")
+    }
+    out
+}
+
+priv fn unique_track_paths(rows: [Map<str, str>]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for r in rows {
+        let fp = r.lookup(LOCAL_FILE_PATH_FIELD) ?? ""
+        if !fp.is_empty() && !seen.contains(fp) {
+            let _ = seen.insert(fp.clone())
+            out.push(fp)
+        }
+    }
+    out
+}
+
+priv fn write_m3u(path: str, tracks: [Map<str, str>]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("#EXTM3U\n")
+    for t in tracks {
+        let fp = t.lookup(LOCAL_FILE_PATH_FIELD) ?? ""
+        if fp.is_empty() { continue }
+        let title = t.lookup("Title") ?? ""
+        let artists = t.lookup("Artists") ?? ""
+        out.push_str(extm3u_entry(fp, title, artists))
+        out.push_byte('\n')
+    }
+    std.sys.write_text(path, out.to_str() catch { std.Malformed { .. } => "#EXTM3U\n" })?
+}
+
+priv fn append_group(mut groups: Map<str, Vec<Map<str, str>>>, key: str, move row: Map<str, str>) {
+    let list: Vec<Map<str, str>> = match groups.lookup(key) {
+        .Some(existing) => existing
+        .None => []
+    }
+    list.push(move row)
+    groups.insert(key.clone(), move list)
+}
+
+priv fn sorted_map_keys(m: Map<str, Vec<Map<str, str>>>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    keys
+}
+
+/// Renders a Rekordbox-compatible XML playlist document.
+pub fn build_rekordbox_xml(
+    all_rows: [Map<str, str>],
+    monthly: Map<str, Vec<Map<str, str>>>,
+    yearly: Map<str, Vec<Map<str, str>>>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+    out.push_str("<DJ_PLAYLISTS Version=\"1.0.0\">\n")
+    out.push_str("  <PRODUCT Name=\"beatport_collector\" Version=\"1.0\" Company=\"\"/>\n")
+    out.push_str("  <COLLECTION Entries=\"${all_rows.len()}\">\n")
+    let track_id_map: Map<str, u64> = Map.new()
+    for i in 0..all_rows.len() {
+        let tid = i + 1
+        let row = all_rows[i]
+        let fp = row.lookup(LOCAL_FILE_PATH_FIELD) ?? ""
+        track_id_map.insert(fp.clone(), tid)
+        let title = xml_escape_attr(row.lookup("Title") ?? "")
+        let artist = xml_escape_attr(row.lookup("Artists") ?? "")
+        let album = xml_escape_attr(row.lookup("Release Title") ?? "")
+        let loc = xml_escape_attr(file_uri_for_windows_path(fp))
+        let raw_ext = path_ext_lower(fp)
+        let kind = if raw_ext.len() > 1 { raw_ext[1..raw_ext.len()].clone() } else { "mp3" }
+        out.push_str("    <TRACK TrackID=\"$tid\" Name=\"$title\" Artist=\"$artist\" Album=\"$album\" Location=\"$loc\" TotalTime=\"0\" Kind=\"$kind\"/>\n")
+    }
+    out.push_str("  </COLLECTION>\n")
+    out.push_str("  <PLAYLISTS>\n")
+    out.push_str("    <NODE Type=\"0\" Name=\"ROOT\">\n")
+    let year_keys = sorted_map_keys(yearly)
+    let month_keys = sorted_map_keys(monthly)
+    for yk in year_keys {
+        let yname = xml_escape_attr(yk)
+        out.push_str("      <NODE Type=\"0\" Name=\"$yname\">\n")
+        let ytracks = unique_track_paths((yearly.lookup(yk) ?? []).view_of())
+        out.push_str("        <NODE Type=\"1\" Name=\"$yname (Full Year)\" KeyType=\"0\" Entries=\"${ytracks.len()}\">\n")
+        for fp in ytracks {
+            if track_id_map.lookup(fp) is .Some(tid) {
+                out.push_str("          <TRACK Key=\"$tid\"/>\n")
+            }
+        }
+        out.push_str("        </NODE>\n")
+        for mk in month_keys {
+            if !mk.starts_with(yk) { continue }
+            let mname = xml_escape_attr(mk)
+            let mtracks = unique_track_paths((monthly.lookup(mk) ?? []).view_of())
+            out.push_str("        <NODE Type=\"1\" Name=\"$mname\" KeyType=\"0\" Entries=\"${mtracks.len()}\">\n")
+            for fp in mtracks {
+                if track_id_map.lookup(fp) is .Some(tid) {
+                    out.push_str("          <TRACK Key=\"$tid\"/>\n")
+                }
+            }
+            out.push_str("        </NODE>\n")
+        }
+        out.push_str("      </NODE>\n")
+    }
+    out.push_str("    </NODE>\n")
+    out.push_str("  </PLAYLISTS>\n")
+    out.push_str("</DJ_PLAYLISTS>\n")
+    out.to_str() ?? ""
+}
+
+/// Creates monthly/yearly `.m3u` playlists (and optional Rekordbox XML).
+/// Returns a map of `{playlist_name: filepath}` for all files written.
+pub fn create_playlists(
+    matched_csv: str,
+    output_dir: str = "playlists",
+    rekordbox_xml: bool = false,
+) -> Map<str, str> needs { std.sys.Fs } fails { PlaylistError, std.sys.IoError, std.Malformed, csv.Error } {
+    std.sys.Fs.make_dir_all(output_dir)?
+    let all = read_csv_file(matched_csv)?
+    let rows: Vec<Map<str, str>> = []
+    for r in all {
+        if !(r.lookup(LOCAL_FILE_PATH_FIELD) ?? "").is_empty() {
+            rows.push(clone_row(r))
+        }
+    }
+    if rows.is_empty() {
+        fail PlaylistError { message: "No matched tracks with local file paths found in CSV" }
+    }
+    let monthly: Map<str, Vec<Map<str, str>>> = Map.new()
+    let yearly: Map<str, Vec<Map<str, str>>> = Map.new()
+    for r in rows {
+        if parse_purchase_year_month(r.lookup("Purchase Date") ?? "") is .Some((yk, mk)) {
+            append_group(mut monthly, mk, clone_row(r))
+            append_group(mut yearly, yk, clone_row(r))
+        }
+    }
+    let created: Map<str, str> = Map.new()
+    for mk in sorted_map_keys(monthly) {
+        let path = path_join(output_dir, "$mk.m3u")
+        write_m3u(path, (monthly.lookup(mk) ?? []).view_of())?
+        created.insert(mk.clone(), path)
+    }
+    for yk in sorted_map_keys(yearly) {
+        let fname = "$yk-0.m3u"
+        let path = path_join(output_dir, fname)
+        write_m3u(path, (yearly.lookup(yk) ?? []).view_of())?
+        created.insert(fname, path)
+    }
+    if rekordbox_xml {
+        let xml_path = path_join(output_dir, "rekordbox_playlists.xml")
+        std.sys.write_text(xml_path, build_rekordbox_xml(rows.view_of(), monthly, yearly))?
+        created.insert("rekordbox_playlists.xml", xml_path)
+    }
+    created
+}

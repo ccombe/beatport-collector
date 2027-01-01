@@ -1,0 +1,368 @@
+/// Type definitions for Beatport data structures and CSV serialization.
+namespace beatport_collector
+
+/// Ordered CSV columns shared by purchase exports and cart exports.
+pub const CSV_FIELDS: [str; 17] = [
+    "Track ID"
+    "Title"
+    "Artists"
+    "Remixers"
+    "Genre"
+    "Sub Genre"
+    "Label"
+    "Catalog Number"
+    "Release Date"
+    "Purchase Date"
+    "Price"
+    "BPM"
+    "Key"
+    "ISRC"
+    "Release ID"
+    "Release Title"
+    "Duration"
+]
+
+// ── Lenient JSON cursor helpers ─────────────────────────────────────────────
+
+/// Reads an optional field as `i64` (tolerating float, bool, numeric string).
+pub fn json_i64(c: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    let .Some(v) = (c.opt_field(key) ?? .None) else { return fallback }
+    match v.kind() ?? .Null {
+        .Number => {
+            if (try v.as_i64()) is .Ok(n) { return n }
+            let f = v.as_f64() catch { std.json.Bad { .. } => return fallback }
+            f.to_i64()
+        }
+        .Bool => if v.as_bool() ?? false { 1 } else { 0 }
+        .Str => std.num.parse_i64(v.as_str() ?? "") ?? fallback
+        _ => fallback
+    }
+}
+
+/// Reads an optional field as `u64`.
+pub fn json_u64(c: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    let n = json_i64(c, key, fallback.to_i64())
+    if n < 0 { fallback } else { n.to_u64() }
+}
+
+/// Reads an optional field as `f64`.
+pub fn json_f64(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    let .Some(v) = (c.opt_field(key) ?? .None) else { return fallback }
+    match v.kind() ?? .Null {
+        .Number => v.as_f64() ?? fallback
+        .Str => std.num.parse_f64(v.as_str() ?? "") ?? fallback
+        _ => fallback
+    }
+}
+
+/// Reads an optional string field, turning JSON `null` into `.None`.
+pub fn json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let .Some(v) = (c.opt_field(key) ?? .None) else { return .None }
+    match v.kind() ?? .Null {
+        .Null => .None
+        .Str => (try v.as_str()).ok()
+        .Number => {
+            if (try v.as_i64()) is .Ok(n) { return .Some("$n") }
+            if (try v.as_f64()) is .Ok(f) { return .Some("$f") }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Reads an optional string field with a fallback for missing or null.
+pub fn json_str(c: std.json.Cursor, key: str, fallback: str = "") -> str {
+    json_opt_str(c, key) ?? fallback
+}
+
+/// Reads an optional boolean field with a fallback.
+pub fn json_bool(c: std.json.Cursor, key: str, fallback: bool = false) -> bool {
+    let .Some(v) = (c.opt_field(key) ?? .None) else { return fallback }
+    match v.kind() ?? .Null {
+        .Bool => v.as_bool() ?? fallback
+        _ => fallback
+    }
+}
+
+/// Reads an optional object sub-cursor (returns `.None` if missing or not an object).
+pub fn json_obj(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let .Some(v) = (c.opt_field(key) ?? .None) else { return .None }
+    if (v.kind() ?? .Null) is .Object { .Some(v) } else { .None }
+}
+
+/// Reads an optional array sub-cursor (returns `.None` if missing or not an array).
+pub fn json_arr(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let .Some(v) = (c.opt_field(key) ?? .None) else { return .None }
+    if (v.kind() ?? .Null) is .Array { .Some(v) } else { .None }
+}
+
+/// Formats `ms` as `M:SS` (empty string when `ms == 0`).
+pub fn format_duration_ms(ms: u64) -> str {
+    if ms == 0 { return "" }
+    let total_secs = ms / 1000
+    let mins = total_secs / 60
+    let secs = total_secs % 60
+    if secs < 10 { "$mins:0$secs" } else { "$mins:$secs" }
+}
+
+// ── Domain structs ──────────────────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub struct Artist {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub slug: str = ""
+    pub role: str = ""
+}
+
+pub fn Artist.from_cursor(c: std.json.Cursor) -> Artist {
+    let role = match json_opt_str(c, "role") {
+        .Some(r) if !r.is_empty() => r
+        _ => json_str(c, "type")
+    }
+    Artist {
+        id: json_i64(c, "id", 0)
+        name: json_str(c, "name")
+        slug: json_str(c, "slug")
+        role
+    }
+}
+
+@derive(Eq, Show)
+pub struct Genre {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub slug: str = ""
+}
+
+pub fn Genre.from_cursor(c: std.json.Cursor) -> Genre {
+    Genre {
+        id: json_i64(c, "id", 0)
+        name: json_str(c, "name")
+        slug: json_str(c, "slug")
+    }
+}
+
+@derive(Eq, Show)
+pub struct KeyInfo {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub camelot_number: i64 = 0
+    pub camelot_letter: str = ""
+}
+
+pub fn KeyInfo.from_cursor(c: std.json.Cursor) -> KeyInfo {
+    KeyInfo {
+        id: json_i64(c, "id", 0)
+        name: json_str(c, "name")
+        camelot_number: json_i64(c, "camelot_number", 0)
+        camelot_letter: json_str(c, "camelot_letter")
+    }
+}
+
+@derive(Eq, Show)
+pub struct Label {
+    pub id: i64 = 0
+    pub name: str = ""
+}
+
+pub fn Label.from_cursor(c: std.json.Cursor) -> Label {
+    Label {
+        id: json_i64(c, "id", 0)
+        name: json_str(c, "name")
+    }
+}
+
+@derive(Eq, Show)
+pub struct Release {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub label: Option<Label> = .None
+}
+
+pub fn Release.from_cursor(c: std.json.Cursor) -> Release {
+    let label: Option<Label> = match json_obj(c, "label") {
+        .Some(lc) => .Some(Label.from_cursor(lc))
+        .None => .None
+    }
+    Release {
+        id: json_i64(c, "id", 0)
+        name: json_str(c, "name")
+        label
+    }
+}
+
+@derive(Show)
+pub struct Price {
+    pub code: str = ""
+    pub symbol: str = ""
+    pub value: f64 = 0.0
+    pub display: str = ""
+}
+
+pub fn Price.from_cursor(c: std.json.Cursor) -> Price {
+    if !((c.kind() ?? .Null) is .Object) { return Price {} }
+    Price {
+        code: json_str(c, "code")
+        symbol: json_str(c, "symbol")
+        value: json_f64(c, "value", 0.0)
+        display: json_str(c, "display")
+    }
+}
+
+/// A Beatport track with full metadata from the downloads, cart, or release API.
+@derive(Show)
+pub struct Track {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub artists: Vec<Artist> = []
+    pub remixers: Vec<Artist> = []
+    pub genre: Option<Genre> = .None
+    pub sub_genre: Option<Genre> = .None
+    pub label: Option<Label> = .None
+    pub release: Option<Release> = .None
+    pub key: Option<KeyInfo> = .None
+    pub price: Price = Price {}
+    pub bpm: i64 = 0
+    pub isrc: str = ""
+    pub catalog_number: str = ""
+    pub slug: str = ""
+    pub publish_date: str = ""
+    pub purchase_date: str = ""
+    pub length_ms: u64 = 0
+    pub length: str = ""
+    pub mix_name: str = ""
+}
+
+priv fn parse_artists_arr(c: std.json.Cursor, key: str) -> Vec<Artist> {
+    let out: Vec<Artist> = []
+    let .Some(arr) = json_arr(c, key) else { return out }
+    let iter = arr
+    while (iter.next_elem() ?? .None) is .Some(elem) {
+        if (elem.kind() ?? .Null) is .Object {
+            out.push(Artist.from_cursor(elem))
+        }
+    }
+    out
+}
+
+pub fn Track.from_downloads_cursor(c: std.json.Cursor) -> Track {
+    let genre: Option<Genre> = match json_obj(c, "genre") {
+        .Some(gc) => .Some(Genre.from_cursor(gc))
+        .None => .None
+    }
+    let sub_genre: Option<Genre> = match json_obj(c, "sub_genre") {
+        .Some(sc) => .Some(Genre.from_cursor(sc))
+        .None => .None
+    }
+    let label: Option<Label> = match json_obj(c, "label") {
+        .Some(lc) => .Some(Label.from_cursor(lc))
+        .None => .None
+    }
+    let release: Option<Release> = match json_obj(c, "release") {
+        .Some(rc) => .Some(Release.from_cursor(rc))
+        .None => .None
+    }
+    let key: Option<KeyInfo> = match json_obj(c, "key") {
+        .Some(kc) => .Some(KeyInfo.from_cursor(kc))
+        .None => .None
+    }
+    let price = match json_obj(c, "price") {
+        .Some(pc) => Price.from_cursor(pc)
+        .None => Price {}
+    }
+    Track {
+        id: json_i64(c, "id", 0)
+        name: json_str(c, "name")
+        artists: parse_artists_arr(c, "artists")
+        remixers: parse_artists_arr(c, "remixers")
+        genre
+        sub_genre
+        label
+        release
+        key
+        price
+        bpm: json_i64(c, "bpm", 0)
+        isrc: json_str(c, "isrc")
+        catalog_number: json_str(c, "catalog_number")
+        slug: json_str(c, "slug")
+        publish_date: json_str(c, "publish_date")
+        purchase_date: json_str(c, "purchase_date")
+        length_ms: json_u64(c, "length_ms", 0)
+        length: json_str(c, "length")
+        mix_name: json_str(c, "mix_name")
+    }
+}
+
+/// Cart items wrap the track: `{item_id, item: {<Track>}, ...}`.
+pub fn Track.from_cart_cursor(c: std.json.Cursor) -> Track {
+    match json_obj(c, "item") {
+        .Some(inner) => Track.from_downloads_cursor(inner)
+        .None => Track.from_downloads_cursor(c)
+    }
+}
+
+/// A Beatport cart (basket).
+@derive(Eq, Show)
+pub struct Cart {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub is_default: bool = false
+    pub person_id: i64 = 0
+}
+
+pub fn Cart.from_cursor(c: std.json.Cursor) -> Cart {
+    Cart {
+        id: json_i64(c, "id", 0)
+        name: json_str(c, "name")
+        is_default: json_bool(c, "default", false)
+        person_id: json_i64(c, "person_id", 0)
+    }
+}
+
+/// A page of results from `/v4/my/downloads/`.
+@derive(Show)
+pub struct DownloadPage {
+    pub count: u64 = 0
+    pub page: str = "1/1"
+    pub per_page: u64 = DEFAULT_PER_PAGE
+    pub results: Vec<Track> = []
+    pub next_url: Option<str> = .None
+    pub previous_url: Option<str> = .None
+}
+
+priv fn join_artist_names(items: [Artist]) -> str {
+    let names: Vec<str> = []
+    for a in items {
+        names.push(a.name.clone())
+    }
+    std.text.join(names, ", ")
+}
+
+/// Converts a `Track` to a CSV row map matching `CSV_FIELDS`.
+pub fn track_to_row(track: Track) -> Map<str, str> {
+    let duration = if track.length_ms > 0 {
+        format_duration_ms(track.length_ms)
+    } else {
+        track.length.clone()
+    }
+    let m: Map<str, str> = Map.new()
+    m.insert("Track ID", if track.id != 0 { "${track.id}" } else { "" })
+    m.insert("Title", track.name.clone())
+    m.insert("Artists", join_artist_names(track.artists.view_of()))
+    m.insert("Remixers", join_artist_names(track.remixers.view_of()))
+    m.insert("Genre", match track.genre { .Some(g) => g.name.clone(), .None => "" })
+    m.insert("Sub Genre", match track.sub_genre { .Some(g) => g.name.clone(), .None => "" })
+    m.insert("Label", match track.label { .Some(l) => l.name.clone(), .None => "" })
+    m.insert("Catalog Number", track.catalog_number.clone())
+    m.insert("Release Date", track.publish_date.clone())
+    m.insert("Purchase Date", track.purchase_date.clone())
+    m.insert("Price", track.price.display.clone())
+    m.insert("BPM", if track.bpm != 0 { "${track.bpm}" } else { "" })
+    m.insert("Key", match track.key { .Some(k) => k.name.clone(), .None => "" })
+    m.insert("ISRC", track.isrc.clone())
+    m.insert("Release ID", match track.release { .Some(r) => "${r.id}", .None => "" })
+    m.insert("Release Title", match track.release { .Some(r) => r.name.clone(), .None => "" })
+    m.insert("Duration", duration)
+    m
+}

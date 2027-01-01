@@ -1,0 +1,23 @@
+/// Export your Beatport purchase history and carts to CSV, match local music
+/// files, generate playlists/Rekordbox XML, and safely enrich audio tags.
+Package {
+    name: "beatport_collector"
+    version: "0.2.0"
+    entry: "beatport_collector.main"
+    src: "src"
+    toolchain: "0.0.30"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

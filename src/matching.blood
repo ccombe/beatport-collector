@@ -1,0 +1,442 @@
+/// Pure matching primitives shared by the SQLite catalog and the in-memory scanner.
+///
+/// Nothing in this module touches the filesystem or the network — every function
+/// is pure over strings so both matchers agree by construction.
+namespace beatport_collector
+
+pub const DEFAULT_EXTENSIONS: [str; 8] = [
+    ".mp3", ".wav", ".flac", ".aiff", ".aac", ".ogg", ".wma", ".m4a"
+]
+
+pub const FILE_PATH_FIELD: str = "File Path"
+pub const LOCAL_FILE_PATH_FIELD: str = "Local File Path"
+
+pub const CATALOG_FIELDS: [str; 11] = [
+    "File Path"
+    "Artist"
+    "Album Artist"
+    "Title"
+    "Album"
+    "ISRC"
+    "Track Number"
+    "Genre"
+    "Date"
+    "Duration"
+    "File Size"
+]
+
+pub const MATCHED_CSV_FIELDS: [str; 18] = [
+    "Track ID"
+    "Title"
+    "Artists"
+    "Remixers"
+    "Genre"
+    "Sub Genre"
+    "Label"
+    "Catalog Number"
+    "Release Date"
+    "Purchase Date"
+    "Price"
+    "BPM"
+    "Key"
+    "ISRC"
+    "Release ID"
+    "Release Title"
+    "Duration"
+    "Local File Path"
+]
+
+priv const MIX_KEYWORDS: [str; 13] = [
+    "mix"
+    "edit"
+    "remix"
+    "version"
+    "rework"
+    "dub"
+    "vocal"
+    "instrumental"
+    "extended"
+    "radio"
+    "reprise"
+    "feat."
+    "featuring"
+]
+
+priv const SIMPLE_SUFFIX_KEYWORDS: [str; 10] = [
+    "original mix"
+    "extended mix"
+    "radio edit"
+    "club mix"
+    "dub mix"
+    "vocal mix"
+    "instrumental"
+    "remix"
+    "edit"
+    "rework"
+]
+
+priv fn push_folded_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    // ASCII fast path
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+        return
+    }
+    // Combining diacritical marks (drop)
+    if cp >= 0x0300u32 && cp <= 0x036Fu32 { return }
+    // Dashes and ellipsis handled by caller or normalized to space
+    if cp == 0x2013u32 || cp == 0x2014u32 || cp == 0x2026u32 {
+        out.push_byte(' ')
+        return
+    }
+    // Latin-1 Supplement & common Latin Extended-A/B folding
+    match cp {
+        0x00C0u32 | 0x00C1u32 | 0x00C2u32 | 0x00C3u32 | 0x00C4u32 | 0x00C5u32 | 0x0100u32 | 0x0102u32 | 0x0104u32 => out.push_byte('A')
+        0x00E0u32 | 0x00E1u32 | 0x00E2u32 | 0x00E3u32 | 0x00E4u32 | 0x00E5u32 | 0x0101u32 | 0x0103u32 | 0x0105u32 => out.push_byte('a')
+        0x00C6u32 => out.push_str("AE")
+        0x00E6u32 => out.push_str("ae")
+        0x00C7u32 | 0x0106u32 | 0x0108u32 | 0x010Au32 | 0x010Cu32 => out.push_byte('C')
+        0x00E7u32 | 0x0107u32 | 0x0109u32 | 0x010Bu32 | 0x010Du32 => out.push_byte('c')
+        0x010Eu32 | 0x0110u32 => out.push_byte('D')
+        0x010Fu32 | 0x0111u32 => out.push_byte('d')
+        0x00C8u32 | 0x00C9u32 | 0x00CAu32 | 0x00CBu32 | 0x0112u32 | 0x0114u32 | 0x0116u32 | 0x0118u32 | 0x011Au32 => out.push_byte('E')
+        0x00E8u32 | 0x00E9u32 | 0x00EAu32 | 0x00EBu32 | 0x0113u32 | 0x0115u32 | 0x0117u32 | 0x0119u32 | 0x011Bu32 => out.push_byte('e')
+        0x011Cu32 | 0x011Eu32 | 0x0120u32 | 0x0122u32 => out.push_byte('G')
+        0x011Du32 | 0x011Fu32 | 0x0121u32 | 0x0123u32 => out.push_byte('g')
+        0x00CCu32 | 0x00CDu32 | 0x00CEu32 | 0x00CFu32 | 0x0128u32 | 0x012Au32 | 0x012Cu32 | 0x012Eu32 | 0x0130u32 => out.push_byte('I')
+        0x00ECu32 | 0x00EDu32 | 0x00EEu32 | 0x00EFu32 | 0x0129u32 | 0x012Bu32 | 0x012Du32 | 0x012Fu32 | 0x0131u32 => out.push_byte('i')
+        0x0141u32 => out.push_byte('L')
+        0x0142u32 => out.push_byte('l')
+        0x00D1u32 | 0x0143u32 | 0x0145u32 | 0x0147u32 => out.push_byte('N')
+        0x00F1u32 | 0x0144u32 | 0x0146u32 | 0x0148u32 => out.push_byte('n')
+        0x00D2u32 | 0x00D3u32 | 0x00D4u32 | 0x00D5u32 | 0x00D6u32 | 0x00D8u32 | 0x014Cu32 | 0x014Eu32 | 0x0150u32 => out.push_byte('O')
+        0x00F2u32 | 0x00F3u32 | 0x00F4u32 | 0x00F5u32 | 0x00F6u32 | 0x00F8u32 | 0x014Du32 | 0x014Fu32 | 0x0151u32 => out.push_byte('o')
+        0x0152u32 => out.push_str("OE")
+        0x0153u32 => out.push_str("oe")
+        0x0154u32 | 0x0156u32 | 0x0158u32 => out.push_byte('R')
+        0x0155u32 | 0x0157u32 | 0x0159u32 => out.push_byte('r')
+        0x015Au32 | 0x015Cu32 | 0x015Eu32 | 0x0160u32 => out.push_byte('S')
+        0x015Bu32 | 0x015Du32 | 0x015Fu32 | 0x0161u32 => out.push_byte('s')
+        0x00DFu32 => out.push_str("ss")
+        0x0162u32 | 0x0164u32 | 0x0166u32 => out.push_byte('T')
+        0x0163u32 | 0x0165u32 | 0x0167u32 => out.push_byte('t')
+        0x00D9u32 | 0x00DAu32 | 0x00DBu32 | 0x00DCu32 | 0x0168u32 | 0x016Au32 | 0x016Cu32 | 0x016Eu32 | 0x0170u32 | 0x0172u32 => out.push_byte('U')
+        0x00F9u32 | 0x00FAu32 | 0x00FBu32 | 0x00FCu32 | 0x0169u32 | 0x016Bu32 | 0x016Du32 | 0x016Fu32 | 0x0171u32 | 0x0173u32 => out.push_byte('u')
+        0x00DDu32 | 0x0176u32 | 0x0178u32 => out.push_byte('Y')
+        0x00FDu32 | 0x00FFu32 | 0x0177u32 => out.push_byte('y')
+        0x0179u32 | 0x017Bu32 | 0x017Du32 => out.push_byte('Z')
+        0x017Au32 | 0x017Cu32 | 0x017Eu32 => out.push_byte('z')
+        0xFB00u32 => out.push_str("ff")
+        0xFB01u32 => out.push_str("fi")
+        0xFB02u32 => out.push_str("fl")
+        _ => {}
+    }
+}
+
+/// Strips diacritics/accents and folds common Latin ligatures to ASCII.
+pub fn strip_diacritics(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for cp in text.chars() {
+        push_folded_codepoint(mut out, cp)
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn lower_word_collapse(s: str, keep_amp_comma: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '-' {
+            if keep_amp_comma { continue }
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+            continue
+        }
+        if b == '&' && !keep_amp_comma {
+            if !prev_space { out.push_byte(' ') }
+            out.push_str("and ")
+            prev_space = true
+            continue
+        }
+        if is_space_byte(b) {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+            continue
+        }
+        if is_word_byte(b) || (keep_amp_comma && (b == '&' || b == ',')) {
+            let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            out.push_byte(lb)
+            prev_space = false
+        }
+    }
+    let res = out.to_str() ?? ""
+    res.trim()
+}
+
+/// Normalizes text for fuzzy matching (strips diacritics, punctuation, `&` -> `and`).
+pub fn normalize(text: str) -> str {
+    let folded = strip_diacritics(text)
+    lower_word_collapse(folded, false)
+}
+
+/// Normalizes artist string: lowercase, strips punctuation (keeping `&` and `,`), collapses spaces.
+pub fn norm_artist(text: str) -> str {
+    let folded = strip_diacritics(text)
+    lower_word_collapse(folded, true)
+}
+
+priv fn is_open_bracket(b: u8) -> bool { b == '(' || b == '[' }
+priv fn is_close_bracket(b: u8) -> bool { b == ')' || b == ']' }
+
+/// Splits a trailing `(...)` or `[...]` group (bounded at 120 bytes inside).
+/// Returns `Some((base, inner))` when `text` ends with a balanced paren/bracket group.
+pub fn split_trailing_paren(text: str) -> Option<(str, str)> {
+    let t = text.trim()
+    if t.len() < 3 { return .None }
+    let last = t.byte(t.len() - 1)
+    if !is_close_bracket(last) { return .None }
+    let close_idx = t.len() - 1
+    // Scan backwards up to 121 bytes to match the bounded `{0,120}` regex guard.
+    let min_open = if close_idx > 121 { close_idx - 121 } else { 0 }
+    let i = close_idx
+    while i > min_open {
+        i -= 1
+        let b = t.byte(i)
+        if is_close_bracket(b) { return .None }
+        if is_open_bracket(b) {
+            let inner = t[(i + 1)..close_idx].trim()
+            if inner.is_empty() { return .None }
+            let base = t[0..i].trim()
+            return .Some((base, inner))
+        }
+    }
+    .None
+}
+
+/// The mix name a title states, or `""` when it states none.
+pub fn declared_mix(title: str) -> str {
+    match split_trailing_paren(title) {
+        .Some((_, mix)) => mix
+        .None => ""
+    }
+}
+
+priv fn contains_any_keyword(low: str, kws: [str]) -> bool {
+    for kw in kws {
+        if low.contains(kw) { return true }
+    }
+    false
+}
+
+priv fn strip_trailing_mix_paren(text: str) -> str {
+    let t = text.trim()
+    let .Some((base, inner)) = split_trailing_paren(t) else { return t }
+    let low = ascii_lower_str(inner)
+    if contains_any_keyword(low, MIX_KEYWORDS) {
+        return base
+    }
+    t
+}
+
+priv fn strip_trailing_dash_or_simple_suffix(text: str) -> (str, str) {
+    let t = text.trim()
+    let low = ascii_lower_str(t)
+    for kw in SIMPLE_SUFFIX_KEYWORDS {
+        if !low.ends_with(kw) { continue }
+        let kw_start = low.len() - kw.len()
+        if kw_start == 0 { continue }
+        let before = t[0..kw_start].trim()
+        // Check dash separator (`-`, en-dash, em-dash)
+        if before.ends_with("-") || before.ends_with("\u{2013}") || before.ends_with("\u{2014}") {
+            let dash_len: u64 = if before.ends_with("-") { 1 } else { 3 }
+            let cut = before[0..(before.len() - dash_len)].trim()
+            if !cut.is_empty() {
+                return (cut, t[kw_start..t.len()].trim())
+            }
+        }
+        // Plain whitespace separator
+        if is_space_byte(t.byte(kw_start - 1)) && !before.is_empty() {
+            return (before, t[kw_start..t.len()].trim())
+        }
+    }
+    (t, "")
+}
+
+/// Strips a trailing ` feat. X` / ` featuring X` / ` ft. X` clause.
+pub fn strip_feat_clause(text: str) -> str {
+    let t = text.trim()
+    let low = ascii_lower_str(t)
+    let markers: [str; 3] = [" feat. ", " featuring ", " ft. "]
+    let best: Option<u64> = .None
+    for m in markers {
+        if (try low.find(m)) is .Ok(pos) {
+            best = match best {
+                .Some(prev) if prev < pos => .Some(prev)
+                _ => .Some(pos)
+            }
+        }
+    }
+    match best {
+        .Some(pos) => t[0..pos].trim()
+        .None => t
+    }
+}
+
+/// Normalizes a title for fuzzy matching by stripping common mix/paren/feat suffixes.
+pub fn clean_title(text: str) -> str {
+    let t = text.trim()
+    t = strip_trailing_mix_paren(t)
+    let (after_suffix, _) = strip_trailing_dash_or_simple_suffix(t)
+    t = after_suffix
+    if split_trailing_paren(t) is .Some((base, _)) {
+        t = base
+    }
+    t = strip_feat_clause(t)
+    normalize(t)
+}
+
+/// Splits `'Mover (Extended Mix)'` -> `('Mover', 'Extended Mix')`.
+pub fn split_mix(title: str) -> (str, str) {
+    let t = title.trim()
+    if split_trailing_paren(t) is .Some((base, mix)) {
+        return (base, mix)
+    }
+    strip_trailing_dash_or_simple_suffix(t)
+}
+
+priv fn is_ascii_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn contains_word(haystack: str, needle: str) -> bool {
+    let from: u64 = 0
+    while from + needle.len() <= haystack.len() {
+        let pos = haystack.find_from(needle, from) catch { NotFound { .. } => return false }
+        let left_ok = pos == 0 || !is_ascii_word(haystack.byte(pos - 1))
+        let end = pos + needle.len()
+        let right_ok = end == haystack.len() || !is_ascii_word(haystack.byte(end))
+        if left_ok && right_ok { return true }
+        from = pos + 1
+    }
+    false
+}
+
+/// True when `mix_name` denotes a stem (instrumental, vocal, a capella, stem, dub).
+pub fn is_stem_mix(mix_name: str) -> bool {
+    let low = ascii_lower_str(mix_name)
+    let stems: [str; 6] = ["instrumental", "vocal", "acapella", "a capella", "stem", "dub"]
+    for s in stems {
+        if contains_word(low, s) { return true }
+    }
+    false
+}
+
+/// Levenshtein edit distance between two strings (over bytes/ASCII-normalized keys).
+pub fn levenshtein(a: str, b: str) -> u64 {
+    let sa = if a.len() >= b.len() { a } else { b }
+    let sb = if a.len() >= b.len() { b } else { a }
+    let la = sa.len()
+    let lb = sb.len()
+    if lb == 0 { return la }
+    let prev: Vec<u64> = Vec.with_capacity(lb + 1)
+    for j in 0..=lb { prev.push(j) }
+    for i in 0..la {
+        let cur: Vec<u64> = Vec.with_capacity(lb + 1)
+        cur.push(i + 1)
+        let ca = sa.byte(i)
+        for j in 0..lb {
+            let cost: u64 = if ca == sb.byte(j) { 0 } else { 1 }
+            let del = prev[j + 1] + 1
+            let ins = cur[j] + 1
+            let sub = prev[j] + cost
+            let best = if del < ins { del } else { ins }
+            cur.push(if sub < best { sub } else { best })
+        }
+        prev = cur
+    }
+    prev[lb]
+}
+
+/// Splits a combined artist string into individual artist names (for comparison keys).
+pub fn parse_artists(text: str) -> Vec<str> {
+    let t = text.clone()
+    let seps: [str; 9] = [",", "&", "feat.", "feat", "ft.", "vs.", "vs", " x ", " / "]
+    for sep in seps {
+        t = t.replace(sep, "||")
+    }
+    let out: Vec<str> = []
+    for part in t.split("||") {
+        let p = part.trim()
+        if !p.is_empty() {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// Checks if any two artist names overlap (exact match or substring either way).
+pub fn artists_overlap(purchase_artists: Set<str>, entry_artists: Set<str>) -> bool {
+    for pa in purchase_artists.items_view() {
+        if entry_artists.contains(pa) { return true }
+    }
+    for pa in purchase_artists.items_view() {
+        for ea in entry_artists.items_view() {
+            if pa.contains(ea) || ea.contains(pa) { return true }
+        }
+    }
+    false
+}
+
+/// A purchase row reduced to the keys the 13 matching strategies compare on.
+pub struct MatchQuery {
+    pub isrc: str
+    pub artist: str
+    pub album: str
+    pub clean: str
+    pub condensed: str
+    pub artists: Set<str>
+    pub first_artist: str
+}
+
+pub fn MatchQuery.from_row(row: Map<str, str>) -> MatchQuery {
+    let artist = norm_artist(row.lookup("Artists") ?? "")
+    let clean = clean_title(row.lookup("Title") ?? "")
+    let parsed = parse_artists(artist)
+    let first_artist = if parsed.is_empty() { "" } else { parsed[0].clone() }
+    let artists: Set<str> = Set.new()
+    for a in parsed { let _ = artists.insert(a.clone()) }
+    MatchQuery {
+        isrc: (row.lookup("ISRC") ?? "").trim()
+        artist
+        album: normalize(row.lookup("Release Title") ?? "")
+        condensed: clean.replace(" ", "")
+        clean
+        artists
+        first_artist
+    }
+}
+
+pub fn MatchQuery.has_fuzzy_keys(q: MatchQuery) -> bool {
+    !q.album.is_empty() && !q.clean.is_empty() && !q.artist.is_empty()
+}
+
+/// Builds a `Set<str>` from parsed artist names of a catalog entry.
+pub fn artist_set(artist: str) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for a in parse_artists(norm_artist(artist)) {
+        let _ = s.insert(a.clone())
+    }
+    s
+}

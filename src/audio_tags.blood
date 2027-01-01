@@ -1,0 +1,1439 @@
+/// Pure-Blood audio container metadata engine (replaces `mutagen`).
+///
+/// Supports reading and writing tags, embedded cover art, frame-id sets (for
+/// verify-replace loss checks), and audio duration across:
+///   - MP3  (ID3v2.3 / ID3v2.4 at offset 0, MPEG frame duration)
+///   - WAV  (RIFF `id3 ` / `ID3 ` chunk, `fmt ` + `data` duration)
+///   - AIFF/AIF (FORM `ID3 ` chunk, `COMM` duration)
+///   - FLAC (STREAMINFO duration, VORBIS_COMMENT, PICTURE blocks)
+///   - M4A/MP4 (`mvhd` duration, `moov.udta.meta.ilst`, `covr`, `stco`/`co64` fixup)
+namespace beatport_collector
+
+/// Error raised when an audio container cannot be parsed or saved.
+@derive(Show)
+pub struct AudioTagError {
+    pub message: str
+}
+
+/// Embedded picture metadata (cover art).
+pub struct AudioPicture {
+    pub pic_type: u8 = 3u8
+    pub mime: str = "image/jpeg"
+    pub desc: str = "Cover"
+    pub data: Vec<u8> = []
+}
+
+// ── Binary helpers ──────────────────────────────────────────────────────────
+
+priv fn rd_u16_be(buf: [u8], at: u64) -> u16 {
+    ((buf[at].to_u16() << 8) | buf[at + 1].to_u16())
+}
+
+priv fn rd_u24_be(buf: [u8], at: u64) -> u64 {
+    (buf[at].to_u64() << 16) | (buf[at + 1].to_u64() << 8) | buf[at + 2].to_u64()
+}
+
+priv fn rd_u32_be(buf: [u8], at: u64) -> u64 {
+    (buf[at].to_u64() << 24)
+        | (buf[at + 1].to_u64() << 16)
+        | (buf[at + 2].to_u64() << 8)
+        | buf[at + 3].to_u64()
+}
+
+priv fn rd_u32_le(buf: [u8], at: u64) -> u64 {
+    buf[at].to_u64()
+        | (buf[at + 1].to_u64() << 8)
+        | (buf[at + 2].to_u64() << 16)
+        | (buf[at + 3].to_u64() << 24)
+}
+
+priv fn rd_u64_be(buf: [u8], at: u64) -> u64 {
+    (rd_u32_be(buf, at) << 32) | rd_u32_be(buf, at + 4)
+}
+
+priv fn rd_synchsafe(buf: [u8], at: u64) -> u64 {
+    ((buf[at].to_u64() & 0x7Fu64) << 21)
+        | ((buf[at + 1].to_u64() & 0x7Fu64) << 14)
+        | ((buf[at + 2].to_u64() & 0x7Fu64) << 7)
+        | (buf[at + 3].to_u64() & 0x7Fu64)
+}
+
+priv fn push_synchsafe(mut out: std.bytes.Bytes, val: u64) {
+    out.push_byte(((val >> 21) & 0x7Fu64).to_u8())
+    out.push_byte(((val >> 14) & 0x7Fu64).to_u8())
+    out.push_byte(((val >> 7) & 0x7Fu64).to_u8())
+    out.push_byte((val & 0x7Fu64).to_u8())
+}
+
+priv fn bytes_eq_str(buf: [u8], at: u64, s: str) -> bool {
+    if at + s.len() > buf.len() { return false }
+    for i in 0..s.len() {
+        if buf[at + i] != s.byte(i) { return false }
+    }
+    true
+}
+
+priv fn slice_to_vec(buf: [u8], start: u64, end: u64) -> Vec<u8> {
+    if end <= start || start >= buf.len() { return [] }
+    let stop = if end > buf.len() { buf.len() } else { end }
+    let out: Vec<u8> = Vec.with_capacity(stop - start)
+    for i in start..stop {
+        out.push(buf[i])
+    }
+    out
+}
+
+priv fn decode_latin1(buf: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(buf.len())
+    for b in buf {
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte((0xC0u8 | (b >> 6)))
+            out.push_byte((0x80u8 | (b & 0x3Fu8)))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn encode_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn decode_utf16(buf: [u8], big_endian: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(buf.len())
+    let i: u64 = 0
+    while i + 1 < buf.len() {
+        let u: u32 = if big_endian {
+            ((buf[i].to_u32() << 8) | buf[i + 1].to_u32())
+        } else {
+            (buf[i].to_u32() | (buf[i + 1].to_u32() << 8))
+        }
+        i += 2
+        if u == 0u32 { break }
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1 < buf.len() {
+            let lo: u32 = if big_endian {
+                ((buf[i].to_u32() << 8) | buf[i + 1].to_u32())
+            } else {
+                (buf[i].to_u32() | (buf[i + 1].to_u32() << 8))
+            }
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                i += 2
+                let cp = 0x10000u32 + ((u - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                encode_utf8_cp(mut out, cp)
+                continue
+            }
+        }
+        encode_utf8_cp(mut out, u)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn decode_id3_string(enc: u8, raw: [u8]) -> str {
+    let end = raw.len()
+    if enc == 0u8 {
+        while end > 0 && raw[end - 1] == 0u8 { end -= 1 }
+        return decode_latin1(raw[0..end])
+    }
+    if enc == 1u8 {
+        if raw.len() >= 2 && raw[0] == 0xFFu8 && raw[1] == 0xFEu8 {
+            return decode_utf16(raw[2..raw.len()], false)
+        }
+        if raw.len() >= 2 && raw[0] == 0xFEu8 && raw[1] == 0xFFu8 {
+            return decode_utf16(raw[2..raw.len()], true)
+        }
+        return decode_utf16(raw, false)
+    }
+    if enc == 2u8 {
+        return decode_utf16(raw, true)
+    }
+    // UTF-8 (enc == 3)
+    while end > 0 && raw[end - 1] == 0u8 { end -= 1 }
+    let s = std.text.from_utf8_slice(raw[0..end]) catch {
+        std.Malformed { .. } => decode_latin1(raw[0..end])
+    }
+    // If multi-value null-separated, return the first value (matching mutagen str(vals[0])).
+    if (try s.find("\0")) is .Ok(z) {
+        return s[0..z].clone()
+    }
+    s
+}
+
+priv fn split_id3_null(enc: u8, data: [u8]) -> (u64, u64) {
+    // Returns (nul_start, after_nul) for first terminator in `data`.
+    if enc == 1u8 || enc == 2u8 {
+        let i: u64 = 0
+        while i + 1 < data.len() {
+            if data[i] == 0u8 && data[i + 1] == 0u8 {
+                return (i, i + 2)
+            }
+            i += 2
+        }
+        return (data.len(), data.len())
+    }
+    for i in 0..data.len() {
+        if data[i] == 0u8 { return (i, i + 1) }
+    }
+    (data.len(), data.len())
+}
+
+priv fn encode_utf16_le_with_bom(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(0xFFu8)
+    out.push_byte(0xFEu8)
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp < 0x10000u32 {
+            out.push_u16_le(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            let hi = (0xD800u32 + (v >> 10)).to_u16()
+            let lo = (0xDC00u32 + (v & 0x3FFu32)).to_u16()
+            out.push_u16_le(hi)
+            out.push_u16_le(lo)
+        }
+    }
+}
+
+priv fn encode_id3_text_payload(version: u8, text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if version >= 4u8 {
+        out.push_byte(3u8)
+        out.push_str(text)
+    } else {
+        out.push_byte(1u8)
+        encode_utf16_le_with_bom(mut out, text)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn is_v24_only_frame(fid: str) -> bool {
+    match fid {
+        "TDEN" | "TDOR" | "TDRC" | "TDRL" | "TDTG" | "TIPL" | "TMCL" | "TMOO"
+        | "TPRO" | "TSOA" | "TSOP" | "TSOT" | "TSST" | "SEEK" | "SIGN" | "ASPI" => true
+        _ => false
+    }
+}
+
+priv fn is_valid_frame_id(buf: [u8], at: u64) -> bool {
+    if at + 4 > buf.len() { return false }
+    for i in 0..4u64 {
+        let b = buf[at + i]
+        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn decode_unsync(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let i: u64 = 0
+    while i < data.len() {
+        out.push(data[i])
+        if data[i] == 0xFFu8 && i + 1 < data.len() && data[i + 1] == 0x00u8 {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+/// One parsed ID3v2 frame, preserving raw payload bytes for unknown frames.
+pub struct Id3Frame {
+    pub fid: str
+    pub flags: u16
+    pub payload: Vec<u8>
+    pub hash_key: str
+    pub is_v24_origin: bool
+}
+
+/// Parsed ID3v2 tag container.
+pub struct Id3Tag {
+    pub version: u8 = 3u8
+    pub frames: Vec<Id3Frame> = []
+}
+
+priv fn frame_hash_key(fid: str, payload: [u8]) -> str {
+    if fid == "TXXX" && !payload.is_empty() {
+        let enc = payload[0]
+        let (nul, _) = split_id3_null(enc, payload[1..payload.len()])
+        let desc = decode_id3_string(enc, payload[1..(1 + nul)])
+        return "TXXX:$desc"
+    }
+    if fid == "APIC" && payload.len() >= 2 {
+        let enc = payload[0]
+        let rest = payload[1..payload.len()]
+        let (_, after_mime) = split_id3_null(0u8, rest)
+        if after_mime + 1 < rest.len() {
+            let desc_part = rest[(after_mime + 1)..rest.len()]
+            let (nul, _) = split_id3_null(enc, desc_part)
+            let desc = decode_id3_string(enc, desc_part[0..nul])
+            return "APIC:$desc"
+        }
+    }
+    fid.clone()
+}
+
+/// Parses an ID3v2 tag block starting at byte 0 of `data`.
+/// Returns `(tag, total_bytes_consumed)` or `(empty_v3, 0)` when no ID3v2 header exists.
+pub fn parse_id3_bytes(data: [u8]) -> (Id3Tag, u64) {
+    if data.len() < 10 || !bytes_eq_str(data, 0, "ID3") {
+        return (Id3Tag {}, 0)
+    }
+    let version = data[3]
+    if version != 3u8 && version != 4u8 {
+        return (Id3Tag {}, 0)
+    }
+    let flags = data[5]
+    let tag_size = rd_synchsafe(data, 6)
+    let total = 10 + tag_size
+    let end = if total > data.len() { data.len() } else { total }
+    let body_vec = if (flags & 0x80u8) != 0u8 {
+        decode_unsync(data[10..end])
+    } else {
+        slice_to_vec(data, 10, end)
+    }
+    let body = body_vec.view_of()
+    let pos: u64 = 0
+    // Skip extended header if present.
+    if (flags & 0x40u8) != 0u8 && body.len() >= 4 {
+        let ext_size = if version == 4u8 { rd_synchsafe(body, 0) } else { rd_u32_be(body, 0) + 4 }
+        pos = if ext_size <= body.len() { ext_size } else { body.len() }
+    }
+    let frames: Vec<Id3Frame> = []
+    while pos + 10 <= body.len() {
+        if body[pos] == 0u8 { break }
+        if !is_valid_frame_id(body, pos) { break }
+        let fid = std.text.from_utf8_slice(body[pos..(pos + 4)]) catch {
+            std.Malformed { .. } => break
+        }
+        let fsize = if version == 4u8 {
+            rd_synchsafe(body, pos + 4)
+        } else {
+            rd_u32_be(body, pos + 4)
+        }
+        let fflags = rd_u16_be(body, pos + 8)
+        pos += 10
+        if fsize == 0 || pos + fsize > body.len() { break }
+        let payload = slice_to_vec(body, pos, pos + fsize)
+        let hkey = frame_hash_key(fid, payload.view_of())
+        frames.push(Id3Frame {
+            fid: fid.clone()
+            flags: fflags
+            payload
+            hash_key: hkey
+            is_v24_origin: version >= 4u8 && is_v24_only_frame(fid)
+        })
+        pos += fsize
+    }
+    (Id3Tag { version, frames }, end)
+}
+
+/// Serializes an `Id3Tag` at `target_version` (3 or 4).
+/// When downgrading from v2.4 to v2.3, v2.4-only frames (other than TDRC which
+/// we preserve directly as widely-read compatibility) stay intact if `target_version == 4`.
+pub fn encode_id3_bytes(tag: Id3Tag, target_version: u8) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    for f in tag.frames {
+        // Simulate mutagen's v2.3 downgrade semantics for non-TDRC v2.4-only frames
+        // only when caller explicitly requests v2.3 without preserving.
+        if target_version == 3u8 && f.is_v24_origin && f.fid != "TDRC" {
+            continue
+        }
+        let pay = f.payload.view_of()
+        // If writing a text frame with encoding 3 (UTF-8) to v2.3, transcode to UTF-16 LE BOM.
+        let out_pay_vec: Vec<u8> = if target_version == 3u8 && f.fid.starts_with("T") && f.fid != "TXXX" && !pay.is_empty() && pay[0] == 3u8 {
+            let txt = decode_id3_string(3u8, pay[1..pay.len()])
+            encode_id3_text_payload(3u8, txt)
+        } else {
+            f.payload.clone()
+        }
+        body.push_str(f.fid)
+        if target_version >= 4u8 {
+            push_synchsafe(mut body, out_pay_vec.len())
+        } else {
+            body.push_u32_be(out_pay_vec.len().to_u32())
+        }
+        body.push_u16_be(f.flags)
+        body.push_bytes(out_pay_vec.view_of())
+    }
+    let out = std.bytes.Bytes.with_capacity(10 + body.len())
+    out.push_str("ID3")
+    out.push_byte(target_version)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    push_synchsafe(mut out, body.len())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Id3Tag.get_text(tag: Id3Tag, fid: str) -> str {
+    for f in tag.frames {
+        if f.fid == fid && !f.payload.is_empty() {
+            let pay = f.payload.view_of()
+            return decode_id3_string(pay[0], pay[1..pay.len()])
+        }
+    }
+    ""
+}
+
+priv fn clone_id3_frame(f: Id3Frame) -> Id3Frame {
+    Id3Frame {
+        fid: f.fid.clone()
+        flags: f.flags
+        payload: f.payload.clone()
+        hash_key: f.hash_key.clone()
+        is_v24_origin: f.is_v24_origin
+    }
+}
+
+priv fn clone_mp4_atom(a: Mp4Atom) -> Mp4Atom {
+    Mp4Atom {
+        kind: a.kind
+        key: a.key.clone()
+        raw: a.raw.clone()
+    }
+}
+
+pub fn Id3Tag.set_text(mut tag: Id3Tag, fid: str, val: str, version: u8) {
+    let kept: Vec<Id3Frame> = []
+    for f in tag.frames {
+        if f.fid != fid { kept.push(clone_id3_frame(f)) }
+    }
+    let pay = encode_id3_text_payload(version, val)
+    kept.push(Id3Frame {
+        fid: fid.clone()
+        flags: 0u16
+        payload: pay
+        hash_key: fid.clone()
+        is_v24_origin: false
+    })
+    tag.frames = kept
+}
+
+pub fn Id3Tag.set_txxx(mut tag: Id3Tag, desc: str, val: str, version: u8) {
+    let hkey = "TXXX:$desc"
+    let kept: Vec<Id3Frame> = []
+    for f in tag.frames {
+        if f.hash_key != hkey { kept.push(clone_id3_frame(f)) }
+    }
+    let pay = std.bytes.Bytes.new()
+    if version >= 4u8 {
+        pay.push_byte(3u8)
+        pay.push_str(desc)
+        pay.push_byte(0u8)
+        pay.push_str(val)
+    } else {
+        pay.push_byte(1u8)
+        encode_utf16_le_with_bom(mut pay, desc)
+        pay.push_byte(0u8)
+        pay.push_byte(0u8)
+        encode_utf16_le_with_bom(mut pay, val)
+    }
+    kept.push(Id3Frame {
+        fid: "TXXX"
+        flags: 0u16
+        payload: std.bytes.Bytes.into_vec(move pay)
+        hash_key: hkey
+        is_v24_origin: false
+    })
+    tag.frames = kept
+}
+
+pub fn Id3Tag.apic_count(tag: Id3Tag) -> u64 {
+    let n: u64 = 0
+    for f in tag.frames {
+        if f.fid == "APIC" { n += 1 }
+    }
+    n
+}
+
+pub fn Id3Tag.add_apic(mut tag: Id3Tag, data: [u8], mime: str, desc: str, pic_type: u8, replace_front: bool, version: u8) {
+    let kept: Vec<Id3Frame> = []
+    for f in tag.frames {
+        if replace_front && f.fid == "APIC" && f.payload.len() >= 2 {
+            let rest = f.payload[1..f.payload.len()]
+            let (_, after_mime) = split_id3_null(0u8, rest)
+            if after_mime < rest.len() && rest[after_mime] == 3u8 {
+                continue
+            }
+        }
+        kept.push(clone_id3_frame(f))
+    }
+    let pay = std.bytes.Bytes.new()
+    pay.push_byte(if version >= 4u8 { 3u8 } else { 0u8 })
+    pay.push_str(mime)
+    pay.push_byte(0u8)
+    pay.push_byte(pic_type)
+    pay.push_str(desc)
+    pay.push_byte(0u8)
+    pay.push_bytes(data)
+    kept.push(Id3Frame {
+        fid: "APIC"
+        flags: 0u16
+        payload: std.bytes.Bytes.into_vec(move pay)
+        hash_key: "APIC:$desc"
+        is_v24_origin: false
+    })
+    tag.frames = kept
+}
+
+pub fn Id3Tag.frame_ids(tag: Id3Tag) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for f in tag.frames {
+        let _ = s.insert(f.hash_key.clone())
+    }
+    s
+}
+
+// ── WAV (RIFF `id3 ` / `ID3 `) & AIFF (FORM `ID3 `) chunk helpers ───────────
+
+priv fn is_id3_chunk_id(buf: [u8], at: u64, case_insensitive: bool) -> bool {
+    if bytes_eq_str(buf, at, "ID3 ") || bytes_eq_str(buf, at, "id3 ") {
+        return true
+    }
+    if case_insensitive && at + 4 <= buf.len() {
+        let b0 = buf[at]
+        let b1 = buf[at + 1]
+        let b2 = buf[at + 2]
+        let b3 = buf[at + 3]
+        return (b0 == 'i' || b0 == 'I') && (b1 == 'd' || b1 == 'D') && b2 == '3' && b3 == ' '
+    }
+    false
+}
+
+/// Reads the ID3v2 payload bytes from a WAV file's RIFF `id3 ` chunk.
+pub fn read_wav_id3(file: [u8]) -> (Id3Tag, bool) fails { AudioTagError } {
+    if file.len() < 12 || !bytes_eq_str(file, 0, "RIFF") || !bytes_eq_str(file, 8, "WAVE") {
+        fail AudioTagError { message: "not a valid RIFF WAVE file" }
+    }
+    let pos: u64 = 12
+    while pos + 8 <= file.len() {
+        let size = rd_u32_le(file, pos + 4)
+        let data_start = pos + 8
+        let data_end = if data_start + size > file.len() { file.len() } else { data_start + size }
+        if is_id3_chunk_id(file, pos, true) {
+            let (tag, _) = parse_id3_bytes(file[data_start..data_end])
+            return (tag, true)
+        }
+        pos = data_start + size + (size & 1u64)
+    }
+    (Id3Tag {}, false)
+}
+
+/// Writes `id3_bytes` inside the WAV file's RIFF `id3 ` chunk (never at byte 0).
+pub fn write_wav_id3(file: [u8], id3_bytes: [u8]) -> Vec<u8> fails { AudioTagError } {
+    if file.len() < 12 || !bytes_eq_str(file, 0, "RIFF") || !bytes_eq_str(file, 8, "WAVE") {
+        fail AudioTagError { message: "not a valid RIFF WAVE file" }
+    }
+    let chunks = std.bytes.Bytes.new()
+    let pos: u64 = 12
+    let replaced = false
+    while pos + 8 <= file.len() {
+        let size = rd_u32_le(file, pos + 4)
+        let data_start = pos + 8
+        let padded = size + (size & 1u64)
+        let chunk_end = if data_start + padded > file.len() { file.len() } else { data_start + padded }
+        if is_id3_chunk_id(file, pos, true) {
+            if !replaced {
+                chunks.push_str("id3 ")
+                chunks.push_u32_le(id3_bytes.len().to_u32())
+                chunks.push_bytes(id3_bytes)
+                if (id3_bytes.len() & 1u64) == 1u64 { chunks.push_byte(0u8) }
+                replaced = true
+            }
+        } else {
+            chunks.push_bytes(file[pos..chunk_end])
+        }
+        pos = chunk_end
+    }
+    if !replaced {
+        chunks.push_str("id3 ")
+        chunks.push_u32_le(id3_bytes.len().to_u32())
+        chunks.push_bytes(id3_bytes)
+        if (id3_bytes.len() & 1u64) == 1u64 { chunks.push_byte(0u8) }
+    }
+    let out = std.bytes.Bytes.with_capacity(12 + chunks.len())
+    out.push_str("RIFF")
+    out.push_u32_le((4 + chunks.len()).to_u32())
+    out.push_str("WAVE")
+    out.push_bytes(chunks.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads the ID3v2 payload bytes from an AIFF/AIFC file's FORM `ID3 ` chunk.
+pub fn read_aiff_id3(file: [u8]) -> (Id3Tag, bool) fails { AudioTagError } {
+    if file.len() < 12 || !bytes_eq_str(file, 0, "FORM") {
+        fail AudioTagError { message: "not a valid FORM AIFF file" }
+    }
+    if !bytes_eq_str(file, 8, "AIFF") && !bytes_eq_str(file, 8, "AIFC") {
+        fail AudioTagError { message: "not a valid AIFF/AIFC form type" }
+    }
+    let pos: u64 = 12
+    while pos + 8 <= file.len() {
+        let size = rd_u32_be(file, pos + 4)
+        let data_start = pos + 8
+        let data_end = if data_start + size > file.len() { file.len() } else { data_start + size }
+        if is_id3_chunk_id(file, pos, false) {
+            let (tag, _) = parse_id3_bytes(file[data_start..data_end])
+            return (tag, true)
+        }
+        pos = data_start + size + (size & 1u64)
+    }
+    (Id3Tag {}, false)
+}
+
+/// Writes `id3_bytes` inside the AIFF/AIFC file's FORM `ID3 ` chunk (never at byte 0).
+pub fn write_aiff_id3(file: [u8], id3_bytes: [u8]) -> Vec<u8> fails { AudioTagError } {
+    if file.len() < 12 || !bytes_eq_str(file, 0, "FORM") {
+        fail AudioTagError { message: "not a valid FORM AIFF file" }
+    }
+    let form_type = file[8..12]
+    let chunks = std.bytes.Bytes.new()
+    let pos: u64 = 12
+    let replaced = false
+    while pos + 8 <= file.len() {
+        let size = rd_u32_be(file, pos + 4)
+        let data_start = pos + 8
+        let padded = size + (size & 1u64)
+        let chunk_end = if data_start + padded > file.len() { file.len() } else { data_start + padded }
+        if is_id3_chunk_id(file, pos, false) {
+            if !replaced {
+                chunks.push_str("ID3 ")
+                chunks.push_u32_be(id3_bytes.len().to_u32())
+                chunks.push_bytes(id3_bytes)
+                if (id3_bytes.len() & 1u64) == 1u64 { chunks.push_byte(0u8) }
+                replaced = true
+            }
+        } else {
+            chunks.push_bytes(file[pos..chunk_end])
+        }
+        pos = chunk_end
+    }
+    if !replaced {
+        chunks.push_str("ID3 ")
+        chunks.push_u32_be(id3_bytes.len().to_u32())
+        chunks.push_bytes(id3_bytes)
+        if (id3_bytes.len() & 1u64) == 1u64 { chunks.push_byte(0u8) }
+    }
+    let out = std.bytes.Bytes.with_capacity(12 + chunks.len())
+    out.push_str("FORM")
+    out.push_u32_be((4 + chunks.len()).to_u32())
+    out.push_bytes(form_type)
+    out.push_bytes(chunks.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ── Audio duration parsers ──────────────────────────────────────────────────
+
+priv fn wav_duration_secs(file: [u8]) -> Option<f64> {
+    if file.len() < 12 || !bytes_eq_str(file, 0, "RIFF") || !bytes_eq_str(file, 8, "WAVE") {
+        return .None
+    }
+    let byte_rate: u64 = 0
+    let data_bytes: u64 = 0
+    let pos: u64 = 12
+    while pos + 8 <= file.len() {
+        let size = rd_u32_le(file, pos + 4)
+        let data_start = pos + 8
+        if bytes_eq_str(file, pos, "fmt ") && size >= 12 && data_start + 12 <= file.len() {
+            byte_rate = rd_u32_le(file, data_start + 8)
+        } else if bytes_eq_str(file, pos, "data") {
+            data_bytes = size
+        }
+        pos = data_start + size + (size & 1u64)
+    }
+    if byte_rate == 0 || data_bytes == 0 { return .None }
+    .Some(data_bytes.to_f64() / byte_rate.to_f64())
+}
+
+priv fn decode_ieee_extended80(buf: [u8]) -> f64 {
+    if buf.len() < 10 { return 0.0 }
+    let exp_raw = rd_u16_be(buf, 0) & 0x7FFFu16
+    let mant = rd_u64_be(buf, 2)
+    if exp_raw == 0u16 && mant == 0u64 { return 0.0 }
+    let exp = exp_raw.to_i64() - 16383 - 63
+    let val = mant.to_f64()
+    if exp >= 0 {
+        let i: i64 = 0
+        while i < exp && i < 64 {
+            val = val * 2.0
+            i += 1
+        }
+    } else {
+        let i: i64 = 0
+        while i < -exp && i < 64 {
+            val = val / 2.0
+            i += 1
+        }
+    }
+    val
+}
+
+priv fn aiff_duration_secs(file: [u8]) -> Option<f64> {
+    if file.len() < 12 || !bytes_eq_str(file, 0, "FORM") { return .None }
+    let pos: u64 = 12
+    while pos + 8 <= file.len() {
+        let size = rd_u32_be(file, pos + 4)
+        let data_start = pos + 8
+        if bytes_eq_str(file, pos, "COMM") && size >= 18 && data_start + 18 <= file.len() {
+            let frames = rd_u32_be(file, data_start + 2)
+            let rate = decode_ieee_extended80(file[(data_start + 8)..(data_start + 18)])
+            if rate > 0.0 {
+                return .Some(frames.to_f64() / rate)
+            }
+            return .None
+        }
+        pos = data_start + size + (size & 1u64)
+    }
+    .None
+}
+
+priv fn mpeg_bitrate_kbps(version_bits: u8, layer_bits: u8, br_idx: u64) -> u64 {
+    if br_idx == 0 || br_idx == 15 { return 0 }
+    // Layer III (bits == 1) — covers the vast majority of MP3 files.
+    if layer_bits == 1u8 {
+        if version_bits == 3u8 {
+            // MPEG-1 Layer III
+            let tbl: [u64; 16] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+            return tbl[br_idx]
+        }
+        // MPEG-2 / 2.5 Layer III
+        let tbl2: [u64; 16] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+        return tbl2[br_idx]
+    }
+    // Layer II (bits == 2)
+    if layer_bits == 2u8 && version_bits == 3u8 {
+        let tbl: [u64; 16] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0]
+        return tbl[br_idx]
+    }
+    0
+}
+
+priv fn mpeg_sample_rate(version_bits: u8, sr_idx: u64) -> u64 {
+    if sr_idx >= 3 { return 0 }
+    if version_bits == 3u8 {
+        let tbl: [u64; 3] = [44100, 48000, 32000]
+        return tbl[sr_idx]
+    }
+    if version_bits == 2u8 {
+        let tbl: [u64; 3] = [22050, 24000, 16000]
+        return tbl[sr_idx]
+    }
+    if version_bits == 0u8 {
+        let tbl: [u64; 3] = [11025, 12000, 8000]
+        return tbl[sr_idx]
+    }
+    0
+}
+
+priv fn mp3_duration_secs(file: [u8]) -> Option<f64> {
+    let (_, start) = parse_id3_bytes(file)
+    let end = file.len()
+    if end >= start + 128 && bytes_eq_str(file, end - 128, "TAG") {
+        end -= 128
+    }
+    let scan_end = if start + 65536 < end { start + 65536 } else { end }
+    let pos = start
+    while pos + 4 <= scan_end {
+        if file[pos] == 0xFFu8 && (file[pos + 1] & 0xE0u8) == 0xE0u8 {
+            let ver = (file[pos + 1] >> 3) & 0x03u8
+            let layer = (file[pos + 1] >> 1) & 0x03u8
+            let br_idx = ((file[pos + 2] >> 4) & 0x0Fu8).to_u64()
+            let sr_idx = ((file[pos + 2] >> 2) & 0x03u8).to_u64()
+            let ch_mode = (file[pos + 3] >> 6) & 0x03u8
+            let br = mpeg_bitrate_kbps(ver, layer, br_idx)
+            let sr = mpeg_sample_rate(ver, sr_idx)
+            if br > 0 && sr > 0 {
+                // Check Xing / Info VBR header for exact frame count.
+                let side_len: u64 = if ver == 3u8 {
+                    if ch_mode == 3u8 { 17 } else { 32 }
+                } else {
+                    if ch_mode == 3u8 { 9 } else { 17 }
+                }
+                let xoff = pos + 4 + side_len
+                if xoff + 12 <= end && (bytes_eq_str(file, xoff, "Xing") || bytes_eq_str(file, xoff, "Info")) {
+                    let xflags = rd_u32_be(file, xoff + 4)
+                    if (xflags & 1u64) != 0u64 {
+                        let frames = rd_u32_be(file, xoff + 8)
+                        let spf: u64 = if ver == 3u8 { 1152 } else { 576 }
+                        if frames > 0 {
+                            return .Some((frames * spf).to_f64() / sr.to_f64())
+                        }
+                    }
+                }
+                // Check VBRI header (Fraunhofer).
+                let voff = pos + 36
+                if voff + 18 <= end && bytes_eq_str(file, voff, "VBRI") {
+                    let frames = rd_u32_be(file, voff + 14)
+                    let spf: u64 = if ver == 3u8 { 1152 } else { 576 }
+                    if frames > 0 {
+                        return .Some((frames * spf).to_f64() / sr.to_f64())
+                    }
+                }
+                let audio_bytes = if end > pos { end - pos } else { 0 }
+                return .Some((audio_bytes.to_f64() * 8.0) / (br.to_f64() * 1000.0))
+            }
+        }
+        pos += 1
+    }
+    .None
+}
+
+// ── FLAC metadata blocks (STREAMINFO, VORBIS_COMMENT, PICTURE) ──────────────
+
+pub struct FlacMeta {
+    pub vendor: str = "beatport-collector"
+    pub comments: Vec<(str, str)> = []
+    pub pictures: Vec<AudioPicture> = []
+    pub duration_secs: Option<f64> = .None
+}
+
+priv fn parse_flac_picture(data: [u8]) -> Option<AudioPicture> {
+    if data.len() < 32 { return .None }
+    let ptype = rd_u32_be(data, 0).to_u8()
+    let mime_len = rd_u32_be(data, 4)
+    let pos: u64 = 8
+    if pos + mime_len + 4 > data.len() { return .None }
+    let mime = decode_latin1(data[pos..(pos + mime_len)])
+    pos += mime_len
+    let desc_len = rd_u32_be(data, pos)
+    pos += 4
+    if pos + desc_len + 20 > data.len() { return .None }
+    let desc = std.text.from_utf8_slice(data[pos..(pos + desc_len)]) ?? ""
+    pos += desc_len + 16
+    let data_len = rd_u32_be(data, pos)
+    pos += 4
+    if pos + data_len > data.len() { return .None }
+    .Some(AudioPicture {
+        pic_type: ptype
+        mime
+        desc
+        data: slice_to_vec(data, pos, pos + data_len)
+    })
+}
+
+priv fn encode_flac_picture(pic: AudioPicture) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(pic.pic_type.to_u32())
+    out.push_u32_be(pic.mime.len().to_u32())
+    out.push_str(pic.mime)
+    out.push_u32_be(pic.desc.len().to_u32())
+    out.push_str(pic.desc)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(pic.data.len().to_u32())
+    out.push_bytes(pic.data.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_vorbis_comment(data: [u8]) -> (str, Vec<(str, str)>) {
+    if data.len() < 8 { return ("", []) }
+    let vlen = rd_u32_le(data, 0)
+    if 4 + vlen + 4 > data.len() { return ("", []) }
+    let vendor = std.text.from_utf8_slice(data[4..(4 + vlen)]) ?? ""
+    let pos = 4 + vlen
+    let count = rd_u32_le(data, pos)
+    pos += 4
+    let comments: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < count && pos + 4 <= data.len() {
+        let clen = rd_u32_le(data, pos)
+        pos += 4
+        if pos + clen > data.len() { break }
+        let entry = std.text.from_utf8_slice(data[pos..(pos + clen)]) ?? ""
+        pos += clen
+        if (try entry.find("=")) is .Ok(eq) {
+            let k = ascii_lower_str(entry[0..eq].clone())
+            let v = entry[(eq + 1)..entry.len()].clone()
+            comments.push((k, v))
+        }
+        i += 1
+    }
+    (vendor, comments)
+}
+
+priv fn encode_vorbis_comment(vendor: str, comments: [(str, str)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(vendor.len().to_u32())
+    out.push_str(vendor)
+    out.push_u32_le(comments.len().to_u32())
+    for (k, v) in comments {
+        let entry = "$k=$v"
+        out.push_u32_le(entry.len().to_u32())
+        out.push_str(entry)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses FLAC metadata blocks (`STREAMINFO`, `VORBIS_COMMENT`, `PICTURE`).
+pub fn read_flac_meta(file: [u8]) -> FlacMeta fails { AudioTagError } {
+    if file.len() < 4 || !bytes_eq_str(file, 0, "fLaC") {
+        fail AudioTagError { message: "not a valid FLAC file" }
+    }
+    let meta = FlacMeta {}
+    let pos: u64 = 4
+    let last = false
+    while !last && pos + 4 <= file.len() {
+        let hdr = file[pos]
+        last = (hdr & 0x80u8) != 0u8
+        let btype = hdr & 0x7Fu8
+        let blen = rd_u24_be(file, pos + 1)
+        pos += 4
+        if pos + blen > file.len() { break }
+        let block = file[pos..(pos + blen)]
+        if btype == 0u8 && blen >= 18 {
+            // STREAMINFO: 20-bit sample rate, 3-bit channels, 5-bit bps, 36-bit total samples
+            let sr = (block[10].to_u64() << 12) | (block[11].to_u64() << 4) | ((block[12].to_u64() >> 4) & 0x0Fu64)
+            let total = ((block[13].to_u64() & 0x0Fu64) << 32)
+                | (block[14].to_u64() << 24)
+                | (block[15].to_u64() << 16)
+                | (block[16].to_u64() << 8)
+                | block[17].to_u64()
+            if sr > 0 && total > 0 {
+                meta.duration_secs = .Some(total.to_f64() / sr.to_f64())
+            }
+        } else if btype == 4u8 {
+            let (vendor, comments) = parse_vorbis_comment(block)
+            meta.vendor = vendor
+            meta.comments = comments
+        } else if btype == 6u8 {
+            if parse_flac_picture(block) is .Some(pic) {
+                meta.pictures.push(move pic)
+            }
+        }
+        pos += blen
+    }
+    meta
+}
+
+priv fn push_flac_block(mut out: std.bytes.Bytes, btype: u8, is_last: bool, payload: [u8]) {
+    let hdr = if is_last { btype | 0x80u8 } else { btype }
+    out.push_byte(hdr)
+    let n = payload.len()
+    out.push_byte(((n >> 16) & 0xFFu64).to_u8())
+    out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+    out.push_byte((n & 0xFFu64).to_u8())
+    out.push_bytes(payload)
+}
+
+/// Rewrites a FLAC file's `VORBIS_COMMENT` and `PICTURE` blocks, keeping all
+/// other metadata blocks and audio frames verbatim.
+pub fn write_flac_meta(file: [u8], meta: FlacMeta) -> Vec<u8> fails { AudioTagError } {
+    if file.len() < 4 || !bytes_eq_str(file, 0, "fLaC") {
+        fail AudioTagError { message: "not a valid FLAC file" }
+    }
+    let kept_types: Vec<u8> = []
+    let kept_payloads: Vec<Vec<u8>> = []
+    let pos: u64 = 4
+    let last = false
+    while !last && pos + 4 <= file.len() {
+        let hdr = file[pos]
+        last = (hdr & 0x80u8) != 0u8
+        let btype = hdr & 0x7Fu8
+        let blen = rd_u24_be(file, pos + 1)
+        pos += 4
+        if pos + blen > file.len() { break }
+        if btype != 4u8 && btype != 6u8 && btype != 1u8 {
+            kept_types.push(btype)
+            kept_payloads.push(slice_to_vec(file, pos, pos + blen))
+        }
+        pos += blen
+    }
+    let audio_start = pos
+    let vc_bytes = encode_vorbis_comment(meta.vendor, meta.comments.view_of())
+    let out_types: Vec<u8> = kept_types
+    let out_payloads: Vec<Vec<u8>> = kept_payloads
+    out_types.push(4u8)
+    out_payloads.push(move vc_bytes)
+    for pic in meta.pictures {
+        out_types.push(6u8)
+        out_payloads.push(encode_flac_picture(pic))
+    }
+    let out = std.bytes.Bytes.with_capacity(file.len() + 256)
+    out.push_str("fLaC")
+    for i in 0..out_types.len() {
+        let is_last = (i + 1) == out_types.len()
+        push_flac_block(mut out, out_types[i], is_last, out_payloads[i].view_of())
+    }
+    out.push_bytes(file[audio_start..file.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ── MP4/M4A box engine (`mvhd`, `moov.udta.meta.ilst`, `stco`/`co64`) ───────
+
+pub struct Mp4Atom {
+    pub kind: [u8; 4]
+    pub key: str
+    pub raw: Vec<u8>
+}
+
+pub struct Mp4Meta {
+    pub atoms: Vec<Mp4Atom> = []
+    pub duration_secs: Option<f64> = .None
+}
+
+@derive(Copy)
+priv struct BoxRange {
+    start: u64
+    hdr: u64
+    end: u64
+    btype: [u8; 4]
+}
+
+priv fn read_box_at(buf: [u8], pos: u64, limit: u64) -> Option<BoxRange> {
+    if pos + 8 > limit { return .None }
+    let sz32 = rd_u32_be(buf, pos)
+    let btype: [u8; 4] = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]
+    if sz32 == 1 {
+        if pos + 16 > limit { return .None }
+        let sz64 = rd_u64_be(buf, pos + 8)
+        if sz64 < 16 || pos + sz64 > limit { return .None }
+        return .Some(BoxRange { start: pos, hdr: 16, end: pos + sz64, btype })
+    }
+    if sz32 == 0 {
+        return .Some(BoxRange { start: pos, hdr: 8, end: limit, btype })
+    }
+    if sz32 < 8 || pos + sz32 > limit { return .None }
+    .Some(BoxRange { start: pos, hdr: 8, end: pos + sz32, btype })
+}
+
+priv fn box_is(b: [u8; 4], s: str) -> bool {
+    s.len() == 4 && b[0] == s.byte(0) && b[1] == s.byte(1) && b[2] == s.byte(2) && b[3] == s.byte(3)
+}
+
+priv fn box_is_bytes(b: [u8; 4], a0: u8, a1: u8, a2: u8, a3: u8) -> bool {
+    b[0] == a0 && b[1] == a1 && b[2] == a2 && b[3] == a3
+}
+
+priv fn mp4_atom_key(btype: [u8; 4], payload: [u8]) -> str {
+    if box_is(btype, "----") {
+        let mean = ""
+        let name = ""
+        let pos: u64 = 0
+        while read_box_at(payload, pos, payload.len()) is .Some(sub) {
+            let body_start = sub.start + sub.hdr
+            if box_is(sub.btype, "mean") && body_start + 4 <= sub.end {
+                mean = std.text.from_utf8_slice(payload[(body_start + 4)..sub.end]) ?? ""
+            } else if box_is(sub.btype, "name") && body_start + 4 <= sub.end {
+                name = std.text.from_utf8_slice(payload[(body_start + 4)..sub.end]) ?? ""
+            }
+            pos = sub.end
+        }
+        return "----:$mean:$name"
+    }
+    if btype[0] == 0xA9u8 {
+        let rest = std.bytes.Bytes.with_capacity(5)
+        rest.push_byte(0xC2u8)
+        rest.push_byte(0xA9u8)
+        rest.push_byte(btype[1])
+        rest.push_byte(btype[2])
+        rest.push_byte(btype[3])
+        return rest.to_str() ?? ""
+    }
+    std.text.from_utf8_slice(btype[0..4]) ?? ""
+}
+
+priv fn parse_mvhd_duration(payload: [u8]) -> Option<f64> {
+    if payload.len() < 20 { return .None }
+    let ver = payload[0]
+    if ver == 0u8 {
+        let timescale = rd_u32_be(payload, 12)
+        let dur = rd_u32_be(payload, 16)
+        if timescale > 0 { return .Some(dur.to_f64() / timescale.to_f64()) }
+    } else if ver == 1u8 && payload.len() >= 32 {
+        let timescale = rd_u32_be(payload, 20)
+        let dur = rd_u64_be(payload, 24)
+        if timescale > 0 { return .Some(dur.to_f64() / timescale.to_f64()) }
+    }
+    .None
+}
+
+priv fn parse_ilst_atoms(ilst: [u8]) -> Vec<Mp4Atom> {
+    let out: Vec<Mp4Atom> = []
+    let pos: u64 = 0
+    while read_box_at(ilst, pos, ilst.len()) is .Some(item) {
+        let pay = ilst[(item.start + item.hdr)..item.end]
+        let key = mp4_atom_key(item.btype, pay)
+        out.push(Mp4Atom {
+            kind: item.btype
+            key
+            raw: slice_to_vec(ilst, item.start, item.end)
+        })
+        pos = item.end
+    }
+    out
+}
+
+/// Reads metadata atoms and duration from an MP4/M4A file.
+pub fn read_mp4_meta(file: [u8]) -> Mp4Meta fails { AudioTagError } {
+    let meta = Mp4Meta {}
+    let pos: u64 = 0
+    let found_moov = false
+    while read_box_at(file, pos, file.len()) is .Some(top) {
+        if box_is(top.btype, "moov") {
+            found_moov = true
+            let mp: u64 = top.start + top.hdr
+            while read_box_at(file, mp, top.end) is .Some(mc) {
+                if box_is(mc.btype, "mvhd") {
+                    meta.duration_secs = parse_mvhd_duration(file[(mc.start + mc.hdr)..mc.end])
+                } else if box_is(mc.btype, "udta") {
+                    let up: u64 = mc.start + mc.hdr
+                    while read_box_at(file, up, mc.end) is .Some(uc) {
+                        if box_is(uc.btype, "meta") && uc.start + uc.hdr + 4 <= uc.end {
+                            let metp: u64 = uc.start + uc.hdr + 4
+                            while read_box_at(file, metp, uc.end) is .Some(mtc) {
+                                if box_is(mtc.btype, "ilst") {
+                                    meta.atoms = parse_ilst_atoms(file[(mtc.start + mtc.hdr)..mtc.end])
+                                }
+                                metp = mtc.end
+                            }
+                        }
+                        up = uc.end
+                    }
+                }
+                mp = mc.end
+            }
+        }
+        pos = top.end
+    }
+    if !found_moov {
+        fail AudioTagError { message: "not a valid MP4/M4A file (missing moov box)" }
+    }
+    meta
+}
+
+priv fn push_mp4_box(mut out: std.bytes.Bytes, btype: [u8; 4], payload: [u8]) {
+    out.push_u32_be((8 + payload.len()).to_u32())
+    out.push_bytes(btype[0..4])
+    out.push_bytes(payload)
+}
+
+priv fn push_mp4_box_str(mut out: std.bytes.Bytes, btype: str, payload: [u8]) {
+    out.push_u32_be((8 + payload.len()).to_u32())
+    out.push_str(btype)
+    out.push_bytes(payload)
+}
+
+priv fn build_data_atom(data_type: u32, content: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(8 + content.len())
+    body.push_u32_be(data_type)
+    body.push_u32_be(0u32)
+    body.push_bytes(content)
+    let out = std.bytes.Bytes.with_capacity(16 + content.len())
+    push_mp4_box_str(mut out, "data", body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn make_mp4_text_atom(btype: [u8; 4], val: str) -> Vec<u8> {
+    let bv = std.bytes.of_str(val)
+    let data = build_data_atom(1u32, bv.view_of())
+    let out = std.bytes.Bytes.new()
+    push_mp4_box(mut out, btype, data.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn make_mp4_tmpo_atom(bpm: u16) -> Vec<u8> {
+    let content = std.bytes.Bytes.new()
+    content.push_u16_be(bpm)
+    let data = build_data_atom(21u32, content.view_of())
+    let out = std.bytes.Bytes.new()
+    push_mp4_box_str(mut out, "tmpo", data.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn make_mp4_freeform_atom(mean: str, name: str, val: str) -> Vec<u8> {
+    let inner = std.bytes.Bytes.new()
+    let mb = std.bytes.Bytes.new()
+    mb.push_u32_be(0u32)
+    mb.push_str(mean)
+    push_mp4_box_str(mut inner, "mean", mb.view_of())
+    let nb = std.bytes.Bytes.new()
+    nb.push_u32_be(0u32)
+    nb.push_str(name)
+    push_mp4_box_str(mut inner, "name", nb.view_of())
+    let bv = std.bytes.of_str(val)
+    inner.push_bytes(build_data_atom(1u32, bv.view_of()).view_of())
+    let out = std.bytes.Bytes.new()
+    push_mp4_box_str(mut out, "----", inner.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn make_mp4_covr_atom(covers: [(Vec<u8>, bool)]) -> Vec<u8> {
+    let inner = std.bytes.Bytes.new()
+    for (bytes, is_png) in covers {
+        let dtype: u32 = if is_png { 14u32 } else { 13u32 }
+        inner.push_bytes(build_data_atom(dtype, bytes.view_of()).view_of())
+    }
+    let out = std.bytes.Bytes.new()
+    push_mp4_box_str(mut out, "covr", inner.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Mp4Meta.first_text(meta: Mp4Meta, key: str) -> str {
+    for atom in meta.atoms {
+        if atom.key != key { continue }
+        let raw = atom.raw.view_of()
+        if read_box_at(raw, 0, raw.len()) is .Some(top) {
+            let pos = top.start + top.hdr
+            while read_box_at(raw, pos, top.end) is .Some(sub) {
+                if box_is(sub.btype, "data") && sub.start + sub.hdr + 8 <= sub.end {
+                    let dstart = sub.start + sub.hdr
+                    let dtype = rd_u32_be(raw, dstart)
+                    let payload = raw[(dstart + 8)..sub.end]
+                    if dtype == 21u32 && payload.len() >= 2 {
+                        return "${rd_u16_be(payload, 0)}"
+                    }
+                    return std.text.from_utf8_slice(payload) ?? ""
+                }
+                pos = sub.end
+            }
+        }
+    }
+    ""
+}
+
+pub fn Mp4Meta.covr_covers(meta: Mp4Meta) -> Vec<(Vec<u8>, bool)> {
+    let out: Vec<(Vec<u8>, bool)> = []
+    for atom in meta.atoms {
+        if atom.key != "covr" { continue }
+        let raw = atom.raw.view_of()
+        if read_box_at(raw, 0, raw.len()) is .Some(top) {
+            let pos = top.start + top.hdr
+            while read_box_at(raw, pos, top.end) is .Some(sub) {
+                if box_is(sub.btype, "data") && sub.start + sub.hdr + 8 <= sub.end {
+                    let dstart = sub.start + sub.hdr
+                    let dtype = rd_u32_be(raw, dstart)
+                    out.push((slice_to_vec(raw, dstart + 8, sub.end), dtype == 14u32))
+                }
+                pos = sub.end
+            }
+        }
+    }
+    out
+}
+
+pub fn Mp4Meta.covr_count(meta: Mp4Meta) -> u64 {
+    meta.covr_covers().len()
+}
+
+pub fn Mp4Meta.set_atom(mut meta: Mp4Meta, key: str, kind: [u8; 4], move raw: Vec<u8>) {
+    let kept: Vec<Mp4Atom> = []
+    for a in meta.atoms {
+        if a.key != key { kept.push(clone_mp4_atom(a)) }
+    }
+    kept.push(Mp4Atom { kind, key: key.clone(), raw })
+    meta.atoms = kept
+}
+
+pub fn Mp4Meta.keys(meta: Mp4Meta) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for a in meta.atoms {
+        let _ = s.insert(a.key.clone())
+    }
+    s
+}
+
+priv fn build_meta_box(ilst_bytes: [u8]) -> Vec<u8> {
+    // Minimal hdlr box for 'mdir'/'appl'
+    let hdlr = std.bytes.Bytes.new()
+    hdlr.push_u32_be(0u32)
+    hdlr.push_u32_be(0u32)
+    hdlr.push_str("mdir")
+    hdlr.push_str("appl")
+    hdlr.push_u32_be(0u32)
+    hdlr.push_u32_be(0u32)
+    hdlr.push_byte(0u8)
+
+    let meta_body = std.bytes.Bytes.new()
+    meta_body.push_u32_be(0u32)
+    push_mp4_box_str(mut meta_body, "hdlr", hdlr.view_of())
+    push_mp4_box_str(mut meta_body, "ilst", ilst_bytes)
+
+    let out = std.bytes.Bytes.new()
+    push_mp4_box_str(mut out, "meta", meta_body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn shift_stco_co64(mut buf: Vec<u8>, start: u64, end: u64, delta: i64) {
+    let pos = start
+    while read_box_at(buf.view_of(), pos, end) is .Some(b) {
+        let body = b.start + b.hdr
+        if box_is(b.btype, "moov") || box_is(b.btype, "trak") || box_is(b.btype, "mdia") || box_is(b.btype, "minf") || box_is(b.btype, "stbl") {
+            shift_stco_co64(mut buf, body, b.end, delta)
+        } else if box_is(b.btype, "stco") && body + 8 <= b.end {
+            let count = rd_u32_be(buf.view_of(), body + 4)
+            let i: u64 = 0
+            while i < count && body + 8 + (i + 1) * 4 <= b.end {
+                let off_pos = body + 8 + i * 4
+                let old_off = rd_u32_be(buf.view_of(), off_pos).to_i64()
+                let new_off = (old_off + delta).to_u64()
+                buf[off_pos] = ((new_off >> 24) & 0xFFu64).to_u8()
+                buf[off_pos + 1] = ((new_off >> 16) & 0xFFu64).to_u8()
+                buf[off_pos + 2] = ((new_off >> 8) & 0xFFu64).to_u8()
+                buf[off_pos + 3] = (new_off & 0xFFu64).to_u8()
+                i += 1
+            }
+        } else if box_is(b.btype, "co64") && body + 8 <= b.end {
+            let count = rd_u32_be(buf.view_of(), body + 4)
+            let i: u64 = 0
+            while i < count && body + 8 + (i + 1) * 8 <= b.end {
+                let off_pos = body + 8 + i * 8
+                let old_off = rd_u64_be(buf.view_of(), off_pos).to_i64()
+                let new_off = (old_off + delta).to_u64()
+                for k in 0..8u64 {
+                    let shift = (7 - k) * 8
+                    buf[off_pos + k] = ((new_off >> shift) & 0xFFu64).to_u8()
+                }
+                i += 1
+            }
+        }
+        pos = b.end
+    }
+}
+
+priv fn rebuild_udta(old_udta: [u8], new_meta_box: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let wrote_meta = false
+    while read_box_at(old_udta, pos, old_udta.len()) is .Some(uc) {
+        if box_is(uc.btype, "meta") {
+            if !wrote_meta {
+                body.push_bytes(new_meta_box)
+                wrote_meta = true
+            }
+        } else {
+            body.push_bytes(old_udta[uc.start..uc.end])
+        }
+        pos = uc.end
+    }
+    if !wrote_meta {
+        body.push_bytes(new_meta_box)
+    }
+    let out = std.bytes.Bytes.new()
+    push_mp4_box_str(mut out, "udta", body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Writes `meta` back into the MP4/M4A file, shifting `stco`/`co64` offsets if
+/// `moov` appears before `mdat` and changes size.
+pub fn write_mp4_meta(file: [u8], meta: Mp4Meta) -> Vec<u8> fails { AudioTagError } {
+    let ilst = std.bytes.Bytes.new()
+    for a in meta.atoms {
+        ilst.push_bytes(a.raw.view_of())
+    }
+    let new_meta_box = build_meta_box(ilst.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(file.len() + new_meta_box.len() + 64)
+    let pos: u64 = 0
+    let found_moov = false
+    let moov_before_mdat = false
+    let saw_mdat = false
+    let moov_delta: i64 = 0
+    let new_moov_start: u64 = 0
+    let new_moov_end: u64 = 0
+    while read_box_at(file, pos, file.len()) is .Some(top) {
+        if box_is(top.btype, "mdat") {
+            saw_mdat = true
+            out.push_bytes(file[top.start..top.end])
+        } else if box_is(top.btype, "moov") {
+            found_moov = true
+            if !saw_mdat { moov_before_mdat = true }
+            let moov_body = std.bytes.Bytes.new()
+            let mp: u64 = top.start + top.hdr
+            let wrote_udta = false
+            while read_box_at(file, mp, top.end) is .Some(mc) {
+                if box_is(mc.btype, "udta") {
+                    let udta_bytes = rebuild_udta(file[(mc.start + mc.hdr)..mc.end], new_meta_box.view_of())
+                    moov_body.push_bytes(udta_bytes.view_of())
+                    wrote_udta = true
+                } else {
+                    moov_body.push_bytes(file[mc.start..mc.end])
+                }
+                mp = mc.end
+            }
+            if !wrote_udta {
+                let udta_bytes = rebuild_udta([], new_meta_box.view_of())
+                moov_body.push_bytes(udta_bytes.view_of())
+            }
+            new_moov_start = out.len()
+            push_mp4_box_str(mut out, "moov", moov_body.view_of())
+            new_moov_end = out.len()
+            let old_len = top.end - top.start
+            let new_len = new_moov_end - new_moov_start
+            moov_delta = new_len.to_i64() - old_len.to_i64()
+        } else {
+            out.push_bytes(file[top.start..top.end])
+        }
+        pos = top.end
+    }
+    if !found_moov {
+        fail AudioTagError { message: "not a valid MP4/M4A file (missing moov box)" }
+    }
+    let result = std.bytes.Bytes.into_vec(move out)
+    if moov_before_mdat && moov_delta != 0 {
+        shift_stco_co64(mut result, new_moov_start + 8, new_moov_end, moov_delta)
+    }
+    result
+}
+
+/// Computes audio duration in seconds for MP3, WAV, AIFF, FLAC, or M4A bytes.
+pub fn audio_duration_from_bytes(ext: str, file: [u8]) -> Option<f64> {
+    match ext {
+        ".mp3" => mp3_duration_secs(file)
+        ".wav" => wav_duration_secs(file)
+        ".aiff" | ".aif" => aiff_duration_secs(file)
+        ".flac" => try { read_flac_meta(file)?.duration_secs } catch { AudioTagError { .. } => .None }
+        ".m4a" | ".mp4" => try { read_mp4_meta(file)?.duration_secs } catch { AudioTagError { .. } => .None }
+        _ => .None
+    }
+}
+
+/// Reads audio duration in seconds from disk (returns `.None` when unreadable).
+pub fn audio_duration_secs(path: str) -> Option<f64> needs { std.sys.Fs } {
+    let ext = path_ext_lower(path)
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    audio_duration_from_bytes(ext, bytes.view_of())
+}
+
+/// Helper to build the 4-byte atom type for MP4 standard copyright-prefixed atoms (`©nam`, etc.).
+pub fn mp4_atom_fourcc(logical_key: str) -> [u8; 4] {
+    match logical_key {
+        "title" => [0xA9u8, 'n', 'a', 'm']
+        "artist" => [0xA9u8, 'A', 'R', 'T']
+        "album" => [0xA9u8, 'a', 'l', 'b']
+        "genre" => [0xA9u8, 'g', 'e', 'n']
+        _ => [0xA9u8, 'd', 'a', 'y']
+    }
+}
+
+/// Logical key string matching mutagen's MP4 atom naming (`©nam`, `©ART`, etc.).
+pub fn mp4_atom_name(logical_key: str) -> str {
+    match logical_key {
+        "title" => "\u{00A9}nam"
+        "artist" => "\u{00A9}ART"
+        "album" => "\u{00A9}alb"
+        "genre" => "\u{00A9}gen"
+        "date" => "\u{00A9}day"
+        "key" => "----:com.apple.iTunes:initialkey"
+        "label" => "----:com.apple.iTunes:LABEL"
+        "isrc" => "----:com.apple.iTunes:ISRC"
+        _ => "tmpo"
+    }
+}

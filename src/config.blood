@@ -1,0 +1,58 @@
+/// Configuration constants, API URLs, and `.env` loading for beatport_collector.
+namespace beatport_collector
+
+pub const VERSION: str = "0.2.0"
+
+// API URLs
+pub const API_BASE: str = "https://api.beatport.com/v4"
+pub const API_BASE_DOCS: str = "https://api.beatport.com"
+pub const DOWNLOADS_ENDPOINT: str = "https://api.beatport.com/v4/my/downloads/"
+pub const CARTS_ENDPOINT: str = "https://api.beatport.com/v4/my/carts/"
+pub const REDIRECT_URI: str = "https://api.beatport.com/v4/auth/o/post-message/"
+pub const CATALOG_TRACKS_URL: str = "https://api.beatport.com/v4/catalog/tracks/"
+pub const MUSICBRAINZ_SEARCH_URL: str = "https://musicbrainz.org/ws/2/recording/"
+pub const DISCOGS_API_BASE: str = "https://api.discogs.com"
+pub const DISCOGS_SEARCH_URL: str = "https://api.discogs.com/database/search"
+
+// API Settings
+pub const DEFAULT_PER_PAGE: u64 = 100
+pub const API_DELAY_SECONDS: f64 = 5.0
+pub const SEARCH_DELAY_SECONDS: f64 = 2.0
+pub const JITTER_FACTOR: f64 = 0.5
+pub const MAX_PAGES_PER_SESSION: u64 = 20
+pub const TIMEOUT_SECONDS: u64 = 30
+pub const TIMEOUT_MS: u64 = 30000
+
+// Default filenames
+pub const SESSION_FILE: str = "beatport_session.json"
+pub const TOKEN_FILE: str = "beatport_token.json"
+pub const DEFAULT_CATALOG_DB: str = "music_catalog.db"
+pub const DEFAULT_TRACK_CACHE: str = "track_cache.json"
+
+// HTTP User-Agents
+pub const USER_AGENT: str = "beatport-collector/0.2.0"
+pub const FALLBACK_USER_AGENT: str = "beatport-collector/0.2.0 ( local library tagging; contact: local )"
+
+/// Loads key/value pairs from a `.env` file using Blood's `config.dotenv`.
+/// Returns an empty map if the file is missing or unreadable.
+pub fn load_dotenv_map(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return out
+    }
+    let entries = config.dotenv.parse(text, path) catch {
+        config.Error { .. } => return out
+    }
+    for e in entries {
+        out.insert(e.key.clone(), e.value.clone())
+    }
+    out
+}
+
+/// Resolves a setting from the process environment first, then `.env` fallback map.
+pub fn env_or_dotenv(dotenv: Map<str, str>, key: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(key) is .Some(v) && !v.is_empty() {
+        return .Some(v)
+    }
+    dotenv.lookup(key)
+}

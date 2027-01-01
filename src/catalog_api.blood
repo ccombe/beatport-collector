@@ -1,0 +1,327 @@
+/// Catalog search against Beatport API v4 and candidate selection rules.
+namespace beatport_collector
+
+pub const DURATION_TOLERANCE_MS: u64 = 7000
+
+/// Minimal catalog track used for tag enrichment and caching.
+@derive(Show)
+pub struct CatalogTrack {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub mix_name: str = ""
+    pub artists: str = ""
+    pub genre: str = ""
+    pub sub_genre: str = ""
+    pub label: str = ""
+    pub release_name: str = ""
+    pub release_id: i64 = 0
+    pub publish_date: str = ""
+    pub bpm: i64 = 0
+    pub key_name: str = ""
+    pub isrc: str = ""
+    pub catalog_number: str = ""
+    pub artwork_url: str = ""
+    pub length_ms: u64 = 0
+}
+
+priv fn artwork_url_from_cursors(data: std.json.Cursor, release_opt: Option<std.json.Cursor>) -> str {
+    let sources: Vec<Option<std.json.Cursor>> = [
+        match release_opt { .Some(rc) => json_obj(rc, "image"), .None => .None }
+        json_obj(data, "image")
+    ]
+    for src in sources {
+        let .Some(img) = src else { continue }
+        let dyn = json_str(img, "dynamic_uri")
+        if !dyn.is_empty() {
+            return dyn.replace("{w}", "500").replace("{h}", "500")
+        }
+        let uri = json_str(img, "uri")
+        if !uri.is_empty() { return uri }
+    }
+    ""
+}
+
+pub fn CatalogTrack.from_api_cursor(c: std.json.Cursor) -> CatalogTrack {
+    let artist_names: Vec<str> = []
+    if json_arr(c, "artists") is .Some(arr) {
+        let iter = arr
+        while (iter.next_elem() ?? .None) is .Some(elem) {
+            if (elem.kind() ?? .Null) is .Object {
+                artist_names.push(json_str(elem, "name"))
+            }
+        }
+    }
+    let genre = match json_obj(c, "genre") { .Some(g) => json_str(g, "name"), .None => "" }
+    let sub_genre = match json_obj(c, "sub_genre") { .Some(g) => json_str(g, "name"), .None => "" }
+    let rel_opt = json_obj(c, "release")
+    let release_name = match rel_opt { .Some(r) => json_str(r, "name"), .None => "" }
+    let release_id = match rel_opt { .Some(r) => json_i64(r, "id", 0), .None => 0 }
+    let label = match json_obj(c, "label") {
+        .Some(l) => json_str(l, "name")
+        .None => match rel_opt {
+            .Some(r) => match json_obj(r, "label") { .Some(rl) => json_str(rl, "name"), .None => "" }
+            .None => ""
+        }
+    }
+    let key_name = match json_obj(c, "key") { .Some(k) => json_str(k, "name"), .None => "" }
+    let pub_date = json_str(c, "publish_date")
+    let publish_date = if pub_date.is_empty() { json_str(c, "new_release_date") } else { pub_date }
+    CatalogTrack {
+        id: json_i64(c, "id", 0)
+        name: json_str(c, "name")
+        mix_name: json_str(c, "mix_name")
+        artists: std.text.join(artist_names, ", ")
+        genre
+        sub_genre
+        label
+        release_name
+        release_id
+        publish_date
+        bpm: json_i64(c, "bpm", 0)
+        key_name
+        isrc: json_str(c, "isrc")
+        catalog_number: json_str(c, "catalog_number")
+        artwork_url: artwork_url_from_cursors(c, rel_opt)
+        length_ms: json_u64(c, "length_ms", 0)
+    }
+}
+
+pub fn CatalogTrack.display_title(t: CatalogTrack) -> str {
+    if t.mix_name.is_empty() {
+        t.name.clone()
+    } else {
+        "${t.name} (${t.mix_name})"
+    }
+}
+
+/// Converts a `CatalogTrack` to tagger logical frame updates (sub-genre wins, YYYY-MM-DD date).
+pub fn CatalogTrack.to_tag_updates(t: CatalogTrack) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("title", t.display_title())
+    m.insert("artist", t.artists.clone())
+    m.insert("album", t.release_name.clone())
+    m.insert("genre", if t.sub_genre.is_empty() { t.genre.clone() } else { t.sub_genre.clone() })
+    let dlen = if t.publish_date.len() > 10 { 10 } else { t.publish_date.len() }
+    m.insert("date", t.publish_date[0..dlen].clone())
+    m.insert("bpm", if t.bpm > 0 { "${t.bpm}" } else { "" })
+    m.insert("key", t.key_name.clone())
+    m.insert("label", t.label.clone())
+    m.insert("isrc", t.isrc.clone())
+    m
+}
+
+/// Serializable JSON snapshot for `track_cache.json` and resume logs.
+pub fn CatalogTrack.to_cache_json(t: CatalogTrack) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":${t.id},\"name\":")
+    std.json.push_str_with(mut out, t.name, std.json.PutStrOptions {})
+    out.push_str(",\"mix_name\":")
+    std.json.push_str_with(mut out, t.mix_name, std.json.PutStrOptions {})
+    out.push_str(",\"artists\":")
+    std.json.push_str_with(mut out, t.artists, std.json.PutStrOptions {})
+    out.push_str(",\"genre\":")
+    std.json.push_str_with(mut out, t.genre, std.json.PutStrOptions {})
+    out.push_str(",\"sub_genre\":")
+    std.json.push_str_with(mut out, t.sub_genre, std.json.PutStrOptions {})
+    out.push_str(",\"label\":")
+    std.json.push_str_with(mut out, t.label, std.json.PutStrOptions {})
+    out.push_str(",\"release_name\":")
+    std.json.push_str_with(mut out, t.release_name, std.json.PutStrOptions {})
+    out.push_str(",\"release_id\":${t.release_id},\"publish_date\":")
+    std.json.push_str_with(mut out, t.publish_date, std.json.PutStrOptions {})
+    out.push_str(",\"bpm\":${t.bpm},\"key_name\":")
+    std.json.push_str_with(mut out, t.key_name, std.json.PutStrOptions {})
+    out.push_str(",\"isrc\":")
+    std.json.push_str_with(mut out, t.isrc, std.json.PutStrOptions {})
+    out.push_str(",\"catalog_number\":")
+    std.json.push_str_with(mut out, t.catalog_number, std.json.PutStrOptions {})
+    out.push_str(",\"artwork_url\":")
+    std.json.push_str_with(mut out, t.artwork_url, std.json.PutStrOptions {})
+    out.push_str(",\"length_ms\":${t.length_ms}}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Rebuilds a `CatalogTrack` from a cached JSON snapshot cursor.
+pub fn CatalogTrack.from_cache_cursor(c: std.json.Cursor) -> CatalogTrack {
+    CatalogTrack {
+        id: json_i64(c, "id", 0)
+        name: json_str(c, "name")
+        mix_name: json_str(c, "mix_name")
+        artists: json_str(c, "artists")
+        genre: json_str(c, "genre")
+        sub_genre: json_str(c, "sub_genre")
+        label: json_str(c, "label")
+        release_name: json_str(c, "release_name")
+        release_id: json_i64(c, "release_id", 0)
+        publish_date: json_str(c, "publish_date")
+        bpm: json_i64(c, "bpm", 0)
+        key_name: json_str(c, "key_name")
+        isrc: json_str(c, "isrc")
+        catalog_number: json_str(c, "catalog_number")
+        artwork_url: json_str(c, "artwork_url")
+        length_ms: json_u64(c, "length_ms", 0)
+    }
+}
+
+/// Searches Beatport `/v4/catalog/tracks/` ordered oldest-first (`publish_date`).
+pub fn search_catalog_tracks(
+    token: str,
+    artist: str,
+    title: str,
+    mix_name: str = "",
+    per_page: u64 = 10,
+    delay_secs: f64 = SEARCH_DELAY_SECONDS,
+) -> Vec<CatalogTrack> needs { http.Client, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    let ea = percent_encode(artist, false, true)
+    let et = percent_encode(title, false, true)
+    let url = "$CATALOG_TRACKS_URL?artist_name=$ea&name=$et&per_page=$per_page&order_by=publish_date"
+    if !mix_name.is_empty() {
+        url = "$url&mix_name=${percent_encode(mix_name, false, true)}"
+    }
+    let raw = beatport_get_text(url, token)?
+    let bv = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bv.view_of())
+    let tracks: Vec<CatalogTrack> = []
+    if json_arr(c, "results") is .Some(arr) {
+        let iter = arr
+        while (iter.next_elem() ?? .None) is .Some(elem) {
+            if (elem.kind() ?? .Null) is .Object {
+                tracks.push(CatalogTrack.from_api_cursor(elem))
+            }
+        }
+    }
+    if delay_secs > 0.0 {
+        jittered_sleep(delay_secs)
+    }
+    tracks
+}
+
+/// Fetches full metadata for one catalog track by ID.
+pub fn fetch_track_detail(token: str, track_id: i64) -> CatalogTrack needs { http.Client, std.sys.Clock } fails { ApiError } {
+    let raw = beatport_get_text("$CATALOG_TRACKS_URL$track_id/", token)?
+    let bv = std.bytes.of_str(raw)
+    CatalogTrack.from_api_cursor(std.json.Cursor.new(bv.view_of()))
+}
+
+priv fn clone_catalog_track(t: CatalogTrack) -> CatalogTrack {
+    CatalogTrack {
+        id: t.id
+        name: t.name.clone()
+        mix_name: t.mix_name.clone()
+        artists: t.artists.clone()
+        genre: t.genre.clone()
+        sub_genre: t.sub_genre.clone()
+        label: t.label.clone()
+        release_name: t.release_name.clone()
+        release_id: t.release_id
+        publish_date: t.publish_date.clone()
+        bpm: t.bpm
+        key_name: t.key_name.clone()
+        isrc: t.isrc.clone()
+        catalog_number: t.catalog_number.clone()
+        artwork_url: t.artwork_url.clone()
+        length_ms: t.length_ms
+    }
+}
+
+/// Picks the oldest release (empty dates sort last, tie-break by lowest id).
+pub fn pick_oldest(tracks: [CatalogTrack]) -> Option<CatalogTrack> {
+    if tracks.is_empty() { return .None }
+    let best_idx: u64 = 0
+    for i in 1..tracks.len() {
+        let bd = if tracks[best_idx].publish_date.is_empty() { "9999" } else { tracks[best_idx].publish_date }
+        let cd = if tracks[i].publish_date.is_empty() { "9999" } else { tracks[i].publish_date }
+        if cd < bd || (cd == bd && tracks[i].id < tracks[best_idx].id) {
+            best_idx = i
+        }
+    }
+    .Some(clone_catalog_track(tracks[best_idx]))
+}
+
+/// Checks whether a query title and catalog track refer to the same recording.
+pub fn title_agrees(query: str, candidate: str, mix_name: str = "") -> bool {
+    let q = normalize(clean_title(query))
+    let c = normalize(clean_title(candidate))
+    if q.is_empty() || c.is_empty() { return false }
+    if !(q == c || q.contains(c) || c.contains(q)) { return false }
+    if mix_name.is_empty() { return true }
+    let want = declared_mix(query)
+    if is_stem_mix(mix_name) && want.is_empty() { return false }
+    want.is_empty() || normalize(want) == normalize(mix_name)
+}
+
+priv fn ms_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Filters candidates whose duration is within `tolerance_ms` of `duration_ms`.
+pub fn within_duration(
+    tracks: [CatalogTrack],
+    duration_ms: Option<u64>,
+    tolerance_ms: u64 = DURATION_TOLERANCE_MS,
+) -> Vec<CatalogTrack> {
+    let out: Vec<CatalogTrack> = []
+    match duration_ms {
+        .None | .Some(0) => {
+            for t in tracks { out.push(clone_catalog_track(t)) }
+        }
+        .Some(dur) => {
+            for t in tracks {
+                if t.length_ms > 0 && ms_diff(t.length_ms, dur) <= tolerance_ms {
+                    out.push(clone_catalog_track(t))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Candidates passing both the title gate and the duration gate.
+pub fn title_agreeing(
+    tracks: [CatalogTrack],
+    title: str,
+    duration_ms: Option<u64>,
+    tolerance_ms: u64 = DURATION_TOLERANCE_MS,
+) -> Vec<CatalogTrack> {
+    let matching_title: Vec<CatalogTrack> = []
+    for t in tracks {
+        if title_agrees(title, t.name, t.mix_name) {
+            matching_title.push(clone_catalog_track(t))
+        }
+    }
+    within_duration(matching_title.view_of(), duration_ms, tolerance_ms)
+}
+
+/// Picks the best candidate: optional title gate, optional duration gate, then oldest.
+/// Returns `(pick, reason)` where reason is `"match"`, `"no-candidates"`, or `"ambiguous"`.
+pub fn pick_best(
+    tracks: [CatalogTrack],
+    duration_ms: Option<u64> = .None,
+    tolerance_ms: u64 = DURATION_TOLERANCE_MS,
+    title: Option<str> = .None,
+) -> (Option<CatalogTrack>, str) {
+    if tracks.is_empty() { return (.None, "no-candidates") }
+    let pool: Vec<CatalogTrack> = match title {
+        .Some(t_want) if !t_want.is_empty() => {
+            let filtered: Vec<CatalogTrack> = []
+            for t in tracks {
+                if title_agrees(t_want, t.name, t.mix_name) {
+                    filtered.push(clone_catalog_track(t))
+                }
+            }
+            filtered
+        }
+        _ => {
+            let all: Vec<CatalogTrack> = []
+            for t in tracks { all.push(clone_catalog_track(t)) }
+            all
+        }
+    }
+    if pool.is_empty() { return (.None, "ambiguous") }
+    if duration_ms is .Some(dur) && dur > 0 {
+        let close = within_duration(pool.view_of(), .Some(dur), tolerance_ms)
+        if close.is_empty() { return (.None, "ambiguous") }
+        return (pick_oldest(close.view_of()), "match")
+    }
+    (pick_oldest(pool.view_of()), "match")
+}

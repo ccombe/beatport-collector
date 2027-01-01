@@ -1,0 +1,742 @@
+/// Command-line interface for `beatport-collector` (all 11 subcommands).
+///
+/// Exit codes:
+///   0 — clean completion
+///   1 — misuse (unknown flag/command, missing argument, missing input file)
+///   2 — runtime/file failure (error, verify-failed, stuck, stopped-early, cart 403, doctor check failed)
+namespace beatport_collector
+
+/// Parsed CLI options across all subcommands.
+pub struct CliArgs {
+    pub command: str = ""
+    pub positionals: Vec<str> = []
+    pub output: Option<str> = .None
+    pub csv_path: Option<str> = .None
+    pub catalog_path: Option<str> = .None
+    pub ext: Option<str> = .None
+    pub playlists: bool = false
+    pub playlist_dir: str = "playlists"
+    pub rekordbox: bool = false
+    pub progress: str = "batch_progress.jsonl"
+    pub cache: str = DEFAULT_TRACK_CACHE
+    pub limit: u64 = 0
+    pub max_pages: u64 = MAX_PAGES_PER_SESSION
+    pub delay: f64 = SEARCH_DELAY_SECONDS
+    pub workers: u64 = 4
+    pub chunk_size: u64 = DEFAULT_CHUNK
+    pub max_failures: u64 = DEFAULT_FAILURE_LIMIT
+    pub apply: bool = false
+    pub apply_now: bool = false
+    pub overwrite: bool = false
+    pub art_overwrite: bool = false
+    pub force: bool = false
+    pub fields: Option<str> = .None
+    pub allow_drives: Option<str> = .None
+    pub username: Option<str> = .None
+    pub password: Option<str> = .None
+    pub token: Option<str> = .None
+    pub list_carts: bool = false
+    pub cart_main: bool = false
+    pub cart_id: Option<i64> = .None
+    pub cart_name: Option<str> = .None
+    pub json: bool = false
+    pub quiet: bool = false
+    pub help: bool = false
+    pub version: bool = false
+}
+
+pub fn usage_text() -> str {
+    """
+usage: beatport-collector <command> [options]
+
+Download your Beatport purchase history and carts, match local audio files,
+build playlists/Rekordbox XML, and safely enrich audio tags.
+
+Commands:
+  download                Full purchase-history export from page 1
+  resume <csv>            Resume a partial download CSV
+  cart                    List Beatport carts (--list) or download a cart to CSV
+  catalog <music_dir>     Build a SQLite catalog DB of local audio files + tags
+  scan-tags <music_dir>   Write sparse-tag manifest JSON (--output REQUIRED)
+  scan <music_dir>        Match local audio files to a purchase CSV (--csv REQUIRED)
+  playlist <matched_csv>  Generate monthly/yearly .m3u playlists (+ --rekordbox)
+  enrich <paths...>       Enrich tags for audio files (dry-run default)
+  batch <input_json>      Resumable batch enrichment (--progress, --apply, --apply-now)
+  apply <match_jsonl>     Apply matches from a dry-run JSONL log (--cache, --progress)
+  doctor                  Offline environment, credential, and guard check
+
+Common flags:
+  --apply, --apply-now, --overwrite, --art-overwrite, --force, --fields F
+  --allow-drives L (default: C), --delay S, --limit N, --workers N
+  --json, --quiet, --username U, --password P, --token T
+  -V, --version, -h, --help
+"""
+}
+
+/// Parses raw argv (starting at first argument after binary name).
+pub fn parse_cli_args(args: [str]) -> Result<CliArgs, str> {
+    let out = CliArgs {}
+    if args.is_empty() {
+        out.help = true
+        return .Ok(out)
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            out.help = true
+            return .Ok(out)
+        }
+        if a == "-V" || a == "--version" {
+            out.version = true
+            return .Ok(out)
+        }
+        if out.command.is_empty() && !a.starts_with("-") {
+            out.command = a.clone()
+            if out.command == "download" || out.command == "resume" {
+                out.delay = API_DELAY_SECONDS
+            } else if out.command == "enrich" {
+                out.limit = 5
+            } else if out.command == "apply" {
+                out.progress = "apply_progress.jsonl"
+                out.delay = 1.0
+            }
+            i += 1
+            continue
+        }
+        match a {
+            "--apply" => out.apply = true
+            "--apply-now" => out.apply_now = true
+            "--overwrite" => out.overwrite = true
+            "--art-overwrite" => out.art_overwrite = true
+            "--force" => out.force = true
+            "--playlists" => out.playlists = true
+            "--rekordbox" => out.rekordbox = true
+            "--list" => out.list_carts = true
+            "--main" => out.cart_main = true
+            "--json" => out.json = true
+            "--quiet" => out.quiet = true
+            "--output" | "--csv" | "--catalog" | "--ext" | "--playlist-dir" | "--output-dir"
+            | "--progress" | "--cache" | "--fields" | "--allow-drives" | "--username"
+            | "--password" | "--token" | "--cart-name" | "--limit" | "--max-pages"
+            | "--delay" | "--workers" | "--chunk-size" | "--max-failures" | "--cart-id" => {
+                if i + 1 >= args.len() {
+                    return .Err("Missing value for $a")
+                }
+                i += 1
+                let val = args[i]
+                match a {
+                    "--output" => out.output = .Some(val.clone())
+                    "--csv" => out.csv_path = .Some(val.clone())
+                    "--catalog" => out.catalog_path = .Some(val.clone())
+                    "--ext" => out.ext = .Some(val.clone())
+                    "--playlist-dir" | "--output-dir" => out.playlist_dir = val.clone()
+                    "--progress" => out.progress = val.clone()
+                    "--cache" => out.cache = val.clone()
+                    "--fields" => out.fields = .Some(val.clone())
+                    "--allow-drives" => out.allow_drives = .Some(val.clone())
+                    "--username" => out.username = .Some(val.clone())
+                    "--password" => out.password = .Some(val.clone())
+                    "--token" => out.token = .Some(val.clone())
+                    "--cart-name" => out.cart_name = .Some(val.clone())
+                    "--limit" => out.limit = std.num.parse_u64(val) catch { _ => return .Err("Invalid --limit: $val") }
+                    "--max-pages" => out.max_pages = std.num.parse_u64(val) catch { _ => return .Err("Invalid --max-pages: $val") }
+                    "--delay" => out.delay = std.num.parse_f64(val) catch { _ => return .Err("Invalid --delay: $val") }
+                    "--workers" => out.workers = std.num.parse_u64(val) catch { _ => return .Err("Invalid --workers: $val") }
+                    "--chunk-size" => out.chunk_size = std.num.parse_u64(val) catch { _ => return .Err("Invalid --chunk-size: $val") }
+                    "--max-failures" => out.max_failures = std.num.parse_u64(val) catch { _ => return .Err("Invalid --max-failures: $val") }
+                    "--cart-id" => out.cart_id = .Some(std.num.parse_i64(val) catch { _ => return .Err("Invalid --cart-id: $val") })
+                    _ => {}
+                }
+            }
+            _ if a.starts_with("-") => return .Err("Unknown flag: $a")
+            _ => out.positionals.push(a.clone())
+        }
+        i += 1
+    }
+    if out.command.is_empty() {
+        return .Err("Missing command (run with --help)")
+    }
+    .Ok(out)
+}
+
+/// Parses comma-separated frame names (`"genre,album"`).
+pub fn parse_fields_arg(raw: Option<str>) -> Option<Set<str>> {
+    let .Some(s) = raw else { return .None }
+    if s.trim().is_empty() { return .None }
+    let out: Set<str> = Set.new()
+    for part in s.split(",") {
+        let p = ascii_lower_str(part.trim())
+        if !p.is_empty() {
+            let _ = out.insert(move p)
+        }
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// Filters paths to those permitted by `--allow-drives` (default `C`).
+pub fn guard_write_paths(paths: [str], spec: Option<str>) -> (Vec<str>, u64) {
+    let parsed = parse_allow_drives(spec)
+    let allow: Set<str> = if parsed.len() == 0 {
+        let def: Set<str> = Set.new()
+        let _ = def.insert("C")
+        def
+    } else {
+        parsed
+    }
+    let kept: Vec<str> = []
+    let blocked: u64 = 0
+    for p in paths {
+        if path_allowed(p, allow) {
+            kept.push(p.clone())
+        } else {
+            blocked += 1
+        }
+    }
+    (kept, blocked)
+}
+
+priv fn write_out(text: str) needs { std.sys.Stdio } {
+    let bv = std.bytes.of_str(text)
+    let _ = try std.sys.Stdio.write_out(bv.view_of())
+}
+
+priv fn extensions_from_arg(ext: Option<str>) -> Set<str> {
+    match ext {
+        .Some(raw) if !raw.trim().is_empty() => {
+            let s: Set<str> = Set.new()
+            for part in raw.split(",") {
+                let e = ascii_lower_str(part.trim())
+                if !e.is_empty() {
+                    let _ = s.insert(if e.starts_with(".") { e } else { ".$e" })
+                }
+            }
+            s
+        }
+        _ => default_extensions_set()
+    }
+}
+
+priv fn resolve_credentials(args: CliArgs, dotenv: Map<str, str>) -> Result<(str, str), str> needs { std.sys.Env } {
+    let user = match args.username {
+        .Some(u) if !u.is_empty() => u.clone()
+        _ => env_or_dotenv(dotenv, "BP_USERNAME") ?? ""
+    }
+    let pass = match args.password {
+        .Some(p) if !p.is_empty() => p.clone()
+        _ => env_or_dotenv(dotenv, "BP_PASSWORD") ?? ""
+    }
+    if user.is_empty() || pass.is_empty() {
+        return .Err("Missing Beatport credentials: set BP_USERNAME/BP_PASSWORD (or .env) or pass --username/--password")
+    }
+    .Ok((user, pass))
+}
+
+priv fn acquire_token(args: CliArgs, dotenv: Map<str, str>) -> Result<str, str> needs { std.sys.Env, http.Client, std.sys.Clock } {
+    let (user, pass) = match resolve_credentials(args, dotenv) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    try {
+        .Ok(oauth_login(user, pass)?.access_token)
+    } catch {
+        ApiError { message, .. } => .Err(message)
+    }
+}
+
+priv fn handle_doctor(args: CliArgs, dotenv: Map<str, str>) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let has_user = env_or_dotenv(dotenv, "BP_USERNAME").is_some()
+    let has_pass = env_or_dotenv(dotenv, "BP_PASSWORD").is_some()
+    let bp_ok = has_user && has_pass
+    let has_discogs = env_or_dotenv(dotenv, "DISCOGS_TOKEN").is_some()
+    let ok = bp_ok && has_discogs
+    let bp_detail = if bp_ok {
+        "BP_USERNAME and BP_PASSWORD are set"
+    } else {
+        "set BP_USERNAME/BP_PASSWORD env vars or pass --username/--password"
+    }
+    let dc_detail = if has_discogs {
+        "DISCOGS_TOKEN is set (Discogs fallback enabled)"
+    } else {
+        "DISCOGS_TOKEN not set (Discogs fallback skipped)"
+    }
+    if args.json {
+        let out = "{\"command\":\"doctor\",\"ok\":$ok,\"checks\":[{\"name\":\"runtime\",\"ok\":true,\"detail\":\"blood native $VERSION\"},{\"name\":\"dependencies\",\"ok\":true,\"detail\":\"pure-blood tags, http/tls (aws-lc), bsqlite, csv, config\"},{\"name\":\"beatport-credentials\",\"ok\":$bp_ok,\"detail\":\"$bp_detail\"},{\"name\":\"discogs-token\",\"ok\":$has_discogs,\"detail\":\"$dc_detail\"},{\"name\":\"drive-guard\",\"ok\":true,\"detail\":\"writes default to C: only (pass --allow-drives to widen)\"}]}\n"
+        write_out(out)
+    } else {
+        let bp_mark = if bp_ok { "ok" } else { "FAIL" }
+        let dc_mark = if has_discogs { "ok" } else { "FAIL" }
+        write_out("  ok runtime: blood native $VERSION\n")
+        write_out("  ok dependencies: pure-blood tags, http/tls (aws-lc), bsqlite, csv, config\n")
+        write_out("  $bp_mark beatport-credentials: $bp_detail\n")
+        write_out("  $dc_mark discogs-token: $dc_detail\n")
+        write_out("  ok drive-guard: writes default to C: only (pass --allow-drives to widen)\n")
+    }
+    if ok { 0u8 } else { 2u8 }
+}
+
+priv fn exit_code_for_counts(counts: Map<str, u64>) -> u8 {
+    let fail_keys: [str; 4] = ["error", "verify-failed", "stuck", "stopped-early"]
+    for k in fail_keys {
+        if (counts.lookup(k) ?? 0) > 0 { return 2u8 }
+    }
+    0u8
+}
+
+priv fn counts_to_json(counts: Map<str, u64>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    for k in counts.keys_view() {
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str_with(mut out, k, std.json.PutStrOptions {})
+        out.push_str(":${counts.lookup(k) ?? 0}")
+    }
+    out.push_byte('}')
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn tracks_to_csv_rows(tracks: [Track]) -> Vec<Map<str, str>> {
+    let rows: Vec<Map<str, str>> = []
+    for t in tracks { rows.push(track_to_row(t)) }
+    rows
+}
+
+priv fn timestamp_slug() -> str needs { std.sys.Clock } {
+    let secs = std.sys.Clock.now() / 1_000_000_000
+    "$secs"
+}
+
+priv fn handle_download(args: CliArgs, dotenv: Map<str, str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    let token = match acquire_token(args, dotenv) {
+        .Ok(t) => t
+        .Err(e) => { std.sys.Stdio.eprintln("beatport-collector: $e"); return 2u8 }
+    }
+    let (tracks, _) = fetch_all_downloads(token, DEFAULT_PER_PAGE, 1, args.delay, .Some(args.max_pages)) catch {
+        ApiError { message, .. } => { std.sys.Stdio.eprintln("beatport-collector: $message"); return 2u8 }
+    }
+    let out_path = args.output ?? "beatport_library_${timestamp_slug()}.csv"
+    let rows = tracks_to_csv_rows(tracks.view_of())
+    write_csv_file(out_path, CSV_FIELDS, rows.view_of()) catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("beatport-collector: $path: ${kind.message()}"); return 2u8 }
+    }
+    write_out("  Saved ${tracks.len()} tracks to $out_path\n")
+    0u8
+}
+
+priv fn handle_resume(args: CliArgs, dotenv: Map<str, str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    if args.positionals.is_empty() {
+        std.sys.Stdio.eprintln("beatport-collector: resume requires an existing CSV path")
+        return 1u8
+    }
+    let existing_csv = args.positionals[0]
+    if !(std.sys.Fs.exists(existing_csv) ?? false) {
+        std.sys.Stdio.eprintln("File not found: $existing_csv")
+        return 1u8
+    }
+    let existing = read_csv_file(existing_csv) catch {
+        _ => { std.sys.Stdio.eprintln("Could not read CSV: $existing_csv"); return 2u8 }
+    }
+    let token = match acquire_token(args, dotenv) {
+        .Ok(t) => t
+        .Err(e) => { std.sys.Stdio.eprintln("beatport-collector: $e"); return 2u8 }
+    }
+    let .Some(first) = fetch_downloads_page(token, 1, DEFAULT_PER_PAGE) else {
+        std.sys.Stdio.eprintln("Failed to fetch page 1.")
+        return 2u8
+    }
+    let total_count = parse_downloads_page(first).count
+    let total_pages = total_pages_for(total_count, DEFAULT_PER_PAGE)
+    let existing_pages = if (existing.len() / DEFAULT_PER_PAGE) > 1 { existing.len() / DEFAULT_PER_PAGE } else { 1 }
+    let start_page = existing_pages + 1
+    if start_page > total_pages {
+        write_out("  No remaining pages to fetch.\n")
+        return 0u8
+    }
+    let remaining = total_pages - start_page + 1
+    let capped = if args.max_pages > 0 && args.max_pages < remaining { args.max_pages } else { remaining }
+    let page_limit = start_page + capped - 1
+    let all_rows = existing
+    let pg = start_page
+    while pg <= page_limit {
+        jittered_sleep(args.delay)
+        let .Some(raw) = fetch_downloads_page(token, pg, DEFAULT_PER_PAGE) else { break }
+        let parsed = parse_downloads_page(raw)
+        for t in parsed.results { all_rows.push(track_to_row(t)) }
+        std.sys.Stdio.eprintln("  Page $pg/$total_pages: ${all_rows.len()} tracks total")
+        pg += 1
+    }
+    let out_path = args.output ?? "beatport_library_${timestamp_slug()}.csv"
+    write_csv_file(out_path, CSV_FIELDS, all_rows.view_of()) catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("beatport-collector: $path: ${kind.message()}"); return 2u8 }
+    }
+    write_out("  DONE! ${all_rows.len()} tracks saved to $out_path\n")
+    0u8
+}
+
+priv fn handle_cart(args: CliArgs, dotenv: Map<str, str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    let token = match args.token {
+        .Some(t) if !t.is_empty() => t.clone()
+        _ => match env_or_dotenv(dotenv, "BP_TOKEN") {
+            .Some(t) if !t.is_empty() => t
+            _ => match acquire_token(args, dotenv) {
+                .Ok(t) => t
+                .Err(e) => { std.sys.Stdio.eprintln("beatport-collector: $e"); return 2u8 }
+            }
+        }
+    }
+    let carts = fetch_carts(token) catch {
+        ApiError { status, message } => {
+            if status == 403u16 {
+                write_out("  Cart access denied (403): carts need a Beatport store token (app:prostore); a username/password login token cannot read them.\n")
+                write_out("  In your logged-in browser on beatport.com, run in DevTools Console: (await fetch('/api/auth/session').then(r=>r.json())).token.accessToken\n")
+                write_out("  Then set BP_TOKEN=<that token> (expires in ~10 minutes) or pass --token.\n")
+                return 2u8
+            }
+            std.sys.Stdio.eprintln("beatport-collector: $message")
+            return 2u8
+        }
+    }
+    if args.list_carts {
+        for c in carts {
+            let marker = ""
+            if c.is_default { marker.push(" (default)") }
+            if c.name == "cart" { marker.push(" (main)") }
+            write_out("  ${c.id}  ${c.name}$marker\n")
+        }
+        return 0u8
+    }
+    let cart = resolve_cart(carts.view_of(), args.cart_id, args.cart_name, args.cart_main) catch {
+        CartError { message } => {
+            write_out("  $message\n")
+            return 1u8
+        }
+    }
+    write_out("  Cart ${cart.id} (${cart.name})\n")
+    let tracks = fetch_all_cart_tracks(token, cart.id, DEFAULT_PER_PAGE, args.delay) catch {
+        ApiError { message, .. } => { std.sys.Stdio.eprintln("beatport-collector: $message"); return 2u8 }
+    }
+    let releases = fetch_all_cart_releases(token, cart.id, DEFAULT_PER_PAGE, args.delay) catch {
+        ApiError { message, .. } => { std.sys.Stdio.eprintln("beatport-collector: $message"); return 2u8 }
+    }
+    let seen: Set<i64> = Set.new()
+    for t in tracks { let _ = seen.insert(t.id) }
+    let added: u64 = 0
+    for i in 0..releases.len() {
+        let rel = releases[i]
+        jittered_sleep(args.delay)
+        let rtracks = fetch_all_release_tracks(token, rel.id, DEFAULT_PER_PAGE, args.delay) catch {
+            ApiError { message, .. } => { std.sys.Stdio.eprintln("beatport-collector: $message"); return 2u8 }
+        }
+        let rev: Vec<Track> = []
+        while !rtracks.is_empty() {
+            if (try rtracks.pop()) is .Ok(t) { rev.push(move t) }
+        }
+        let fresh: u64 = 0
+        while !rev.is_empty() {
+            if (try rev.pop()) is .Ok(t) {
+                if !seen.contains(t.id) {
+                    let _ = seen.insert(t.id)
+                    tracks.push(move t)
+                    fresh += 1
+                    added += 1
+                }
+            }
+        }
+        write_out("  Release ${i + 1}/${releases.len()}: ${rel.name} (+$fresh tracks, ${tracks.len()} total)\n")
+    }
+    let out_path = args.output ?? "beatport_cart_${cart.id}_${timestamp_slug()}.csv"
+    let rows = tracks_to_csv_rows(tracks.view_of())
+    write_csv_file(out_path, CSV_FIELDS, rows.view_of()) catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("beatport-collector: $path: ${kind.message()}"); return 2u8 }
+    }
+    write_out("  ${tracks.len() - added} direct tracks + ${releases.len()} releases (+$added tracks)\n")
+    write_out("  Saved ${tracks.len()} tracks to $out_path\n")
+    0u8
+}
+
+priv fn handle_catalog(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if args.positionals.is_empty() {
+        std.sys.Stdio.eprintln("beatport-collector: catalog requires <music_dir>")
+        return 1u8
+    }
+    let music_dir = args.positionals[0]
+    let out_path = args.output ?? "music_catalog_${timestamp_slug()}.db"
+    let exts = extensions_from_arg(args.ext)
+    let (count, total, with_isrc) = build_catalog_db(music_dir, out_path, exts) catch {
+        CatalogError { message } => { std.sys.Stdio.eprintln("beatport-collector: $message"); return 2u8 }
+        _ => { std.sys.Stdio.eprintln("beatport-collector: SQLite catalog error"); return 2u8 }
+    }
+    write_out("  Catalogued $count files to $out_path (tracks=$total, with_isrc=$with_isrc)\n")
+    0u8
+}
+
+priv fn handle_scan_tags(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.positionals.is_empty() {
+        std.sys.Stdio.eprintln("beatport-collector: scan-tags requires <music_dir>")
+        return 1u8
+    }
+    let .Some(out_path) = args.output else {
+        std.sys.Stdio.eprintln("beatport-collector: scan-tags requires --output <manifest.json>")
+        return 1u8
+    }
+    let (json, sparse, total) = scan_sparse_manifest_json(args.positionals[0], args.ext)
+    std.sys.write_text(out_path, json) catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("beatport-collector: $path: ${kind.message()}"); return 2u8 }
+    }
+    write_out("  $sparse sparse of $total files -> $out_path\n")
+    0u8
+}
+
+priv fn handle_scan(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if args.positionals.is_empty() {
+        std.sys.Stdio.eprintln("beatport-collector: scan requires <music_dir>")
+        return 1u8
+    }
+    let .Some(csv_path) = args.csv_path else {
+        std.sys.Stdio.eprintln("beatport-collector: scan requires --csv <purchases.csv>")
+        return 1u8
+    }
+    let out_path = args.output ?? "beatport_matched_${timestamp_slug()}.csv"
+    let (matched, unmatched, total) = run_scan(args.positionals[0], csv_path, args.catalog_path, extensions_from_arg(args.ext), out_path) catch {
+        CatalogError { message } => { std.sys.Stdio.eprintln("beatport-collector: $message"); return 2u8 }
+        _ => { std.sys.Stdio.eprintln("beatport-collector: scan failed"); return 2u8 }
+    }
+    let created: Map<str, str> = if args.playlists {
+        create_playlists(out_path, args.playlist_dir, args.rekordbox) catch {
+            PlaylistError { message } => { std.sys.Stdio.eprintln("beatport-collector: $message"); return 2u8 }
+            _ => { std.sys.Stdio.eprintln("beatport-collector: playlist creation failed"); return 2u8 }
+        }
+    } else {
+        Map.new()
+    }
+    if args.json {
+        let pl_out = std.bytes.Bytes.new()
+        pl_out.push_byte('{')
+        let first = true
+        for k in created.keys_view() {
+            if !first { pl_out.push_byte(',') }
+            first = false
+            std.json.push_str_with(mut pl_out, k, std.json.PutStrOptions {})
+            pl_out.push_byte(':')
+            std.json.push_str_with(mut pl_out, created.lookup(k) ?? "", std.json.PutStrOptions {})
+        }
+        pl_out.push_byte('}')
+        let pls = pl_out.to_str() catch { std.Malformed { .. } => "{}" }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"command\":\"scan\",\"matched_csv\":")
+        std.json.push_str_with(mut out, out_path, std.json.PutStrOptions {})
+        out.push_str(",\"matched\":$matched,\"unmatched\":$unmatched,\"total\":$total,\"playlists\":$pls}\n")
+        write_out(out.to_str() catch { std.Malformed { .. } => "{}\n" })
+    } else {
+        write_out("  Matched: $matched/$total tracks  Unmatched: $unmatched\n")
+        write_out("  Saved to $out_path\n")
+    }
+    0u8
+}
+
+priv fn handle_playlist(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.positionals.is_empty() {
+        std.sys.Stdio.eprintln("beatport-collector: playlist requires <matched_csv>")
+        return 1u8
+    }
+    let created = create_playlists(args.positionals[0], args.playlist_dir, args.rekordbox) catch {
+        PlaylistError { message } => { std.sys.Stdio.eprintln("beatport-collector: $message"); return 2u8 }
+        _ => { std.sys.Stdio.eprintln("beatport-collector: playlist creation failed"); return 2u8 }
+    }
+    write_out("  Created ${created.len()} files in ${args.playlist_dir}/\n")
+    0u8
+}
+
+priv fn handle_enrich(args: CliArgs, dotenv: Map<str, str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    if args.positionals.is_empty() {
+        std.sys.Stdio.eprintln("beatport-collector: enrich requires at least one file path")
+        return 1u8
+    }
+    let paths: Vec<str> = if args.apply {
+        let (kept, blocked) = guard_write_paths(args.positionals.view_of(), args.allow_drives)
+        if blocked > 0 && !(args.quiet || args.json) {
+            write_out("  BLOCKED $blocked path(s): drive not in allow-list (use --allow-drives)\n")
+        }
+        kept
+    } else {
+        let all: Vec<str> = []
+        for p in args.positionals { all.push(p.clone()) }
+        all
+    }
+    let token = match acquire_token(args, dotenv) {
+        .Ok(t) => t
+        .Err(e) => { std.sys.Stdio.eprintln("beatport-collector: $e"); return 2u8 }
+    }
+    let discogs_tok = env_or_dotenv(dotenv, "DISCOGS_TOKEN") ?? ""
+    let mode = WriteMode {
+        dry_run: !args.apply
+        overwrite: args.overwrite
+        art_overwrite: args.art_overwrite
+        fields: parse_fields_arg(args.fields)
+    }
+    let results = enrich_files(token, paths.view_of(), args.limit, mode, args.delay, args.force, discogs_tok)
+    let any_failed = false
+    let summaries: Vec<str> = []
+    for r in results {
+        if r.status is .Error || r.status is .VerifyFailed { any_failed = true }
+        summaries.push(r.to_summary_json())
+        if args.quiet || args.json { continue }
+        write_out("  ${ascii_upper_str(EnrichStatus.as_wire(r.status))} ${r.artist} - ${r.title} (${r.path})\n")
+    }
+    if args.json {
+        let dry_s = if args.apply { "false" } else { "true" }
+        write_out("{\"command\":\"enrich\",\"dry_run\":$dry_s,\"results\":[${std.text.join(summaries, ",")}]}\n")
+    }
+    if any_failed { 2u8 } else { 0u8 }
+}
+
+priv fn guard_manifest(entries: [ManifestEntry], spec: Option<str>, quiet: bool) -> Vec<ManifestEntry> needs { std.sys.Stdio } {
+    let raw_paths: Vec<str> = []
+    for e in entries { raw_paths.push(e.path.clone()) }
+    let (kept_paths, blocked) = guard_write_paths(raw_paths.view_of(), spec)
+    if blocked > 0 && !quiet {
+        write_out("  BLOCKED $blocked path(s): drive not in allow-list (use --allow-drives)\n")
+    }
+    let allow_set: Set<str> = Set.new()
+    for p in kept_paths { let _ = allow_set.insert(p.clone()) }
+    let out: Vec<ManifestEntry> = []
+    for e in entries {
+        if allow_set.contains(e.path) {
+            out.push(ManifestEntry {
+                path: e.path.clone()
+                beatport_id: e.beatport_id
+                snapshot_json: e.snapshot_json.clone()
+            })
+        }
+    }
+    out
+}
+
+priv fn handle_batch(args: CliArgs, dotenv: Map<str, str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    if args.positionals.is_empty() {
+        std.sys.Stdio.eprintln("beatport-collector: batch requires <input_json>")
+        return 1u8
+    }
+    let manifest = load_manifest(args.positionals[0]) catch {
+        _ => { std.sys.Stdio.eprintln("beatport-collector: could not load manifest ${args.positionals[0]}"); return 2u8 }
+    }
+    if args.limit > 0 && manifest.len() > args.limit {
+        manifest = manifest.slice(0, args.limit)
+    }
+    let quiet = args.quiet || args.json
+    if args.apply || args.apply_now {
+        manifest = guard_manifest(manifest.view_of(), args.allow_drives, quiet)
+    }
+    let token = match acquire_token(args, dotenv) {
+        .Ok(t) => t
+        .Err(e) => { std.sys.Stdio.eprintln("beatport-collector: $e"); return 2u8 }
+    }
+    let discogs_tok = env_or_dotenv(dotenv, "DISCOGS_TOKEN") ?? ""
+    let chunk = if args.chunk_size > 0 { args.chunk_size } else { 1_000_000_000u64 }
+    let (counts, updated, tripped) = run_batch(
+        manifest.view_of(),
+        token,
+        args.apply,
+        args.progress,
+        args.cache,
+        args.delay,
+        args.art_overwrite,
+        args.apply_now,
+        chunk,
+        args.max_failures,
+        args.force,
+        move parse_fields_arg(args.fields),
+        discogs_tok,
+        quiet,
+    )
+    if args.json {
+        write_out("{\"command\":\"batch\",\"total\":${manifest.len()},\"updated\":$updated,\"counts\":${counts_to_json(counts)}}\n")
+    } else {
+        write_out("  DONE ${manifest.len()} files: updated=$updated ${counts_to_json(counts)}\n")
+        if tripped {
+            write_out("  STOPPED EARLY: too many consecutive failures. Fix the cause, then rerun to resume from ${args.progress}.\n")
+        }
+    }
+    exit_code_for_counts(counts)
+}
+
+priv fn handle_apply(args: CliArgs, dotenv: Map<str, str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    if args.positionals.is_empty() {
+        std.sys.Stdio.eprintln("beatport-collector: apply requires <match_jsonl>")
+        return 1u8
+    }
+    let manifest = load_matched(args.positionals[0]) catch {
+        _ => { std.sys.Stdio.eprintln("beatport-collector: could not load matches ${args.positionals[0]}"); return 2u8 }
+    }
+    if args.limit > 0 && manifest.len() > args.limit {
+        manifest = manifest.slice(0, args.limit)
+    }
+    let quiet = args.quiet || args.json
+    manifest = guard_manifest(manifest.view_of(), args.allow_drives, quiet)
+    let token = match acquire_token(args, dotenv) {
+        .Ok(t) => t
+        .Err(e) => { std.sys.Stdio.eprintln("beatport-collector: $e"); return 2u8 }
+    }
+    let discogs_tok = env_or_dotenv(dotenv, "DISCOGS_TOKEN") ?? ""
+    let (counts, updated, _) = run_batch(
+        manifest.view_of(),
+        token,
+        true,
+        args.progress,
+        args.cache,
+        args.delay,
+        args.art_overwrite,
+        false,
+        DEFAULT_CHUNK,
+        DEFAULT_FAILURE_LIMIT,
+        false,
+        move parse_fields_arg(args.fields),
+        discogs_tok,
+        quiet,
+    )
+    if args.json {
+        write_out("{\"command\":\"apply\",\"total\":${manifest.len()},\"updated\":$updated,\"counts\":${counts_to_json(counts)}}\n")
+    } else {
+        write_out("  DONE ${manifest.len()} files: updated=$updated ${counts_to_json(counts)}\n")
+    }
+    exit_code_for_counts(counts)
+}
+
+/// Dispatches parsed CLI arguments to the selected subcommand handler.
+pub fn run_cli(raw_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    let args = match parse_cli_args(raw_args) {
+        .Ok(a) => a
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("beatport-collector: error: $msg")
+            return 1u8
+        }
+    }
+    if args.help {
+        write_out(usage_text())
+        return 0u8
+    }
+    if args.version {
+        write_out("beatport-collector $VERSION\n")
+        return 0u8
+    }
+    let dotenv = load_dotenv_map(".env")
+    match args.command {
+        "download" => handle_download(args, dotenv)
+        "resume" => handle_resume(args, dotenv)
+        "cart" => handle_cart(args, dotenv)
+        "catalog" => handle_catalog(args)
+        "scan-tags" => handle_scan_tags(args)
+        "scan" => handle_scan(args)
+        "playlist" => handle_playlist(args)
+        "enrich" => handle_enrich(args, dotenv)
+        "batch" => handle_batch(args, dotenv)
+        "apply" => handle_apply(args, dotenv)
+        "doctor" => handle_doctor(args, dotenv)
+        other => {
+            std.sys.Stdio.eprintln("beatport-collector: error: unknown command '$other'")
+            1u8
+        }
+    }
+}

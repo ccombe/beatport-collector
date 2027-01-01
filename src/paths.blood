@@ -1,0 +1,262 @@
+/// Path translation between Windows, WSL, and file URIs, plus the drive allow-list.
+///
+/// One module owns every conversion so enrich, playlist, and cli agree:
+/// `file://C:\...` <-> `/mnt/c/...` <-> `file://localhost/...` URIs.
+namespace beatport_collector
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Returns the lowercase ASCII copy of `s`.
+pub fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Returns the uppercase ASCII copy of `s`.
+pub fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_upper_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Returns the lowercase file extension including the leading dot (e.g. `".mp3"`), or `""`.
+pub fn path_ext_lower(path: str) -> str {
+    let last_sep: Option<u64> = .None
+    let last_dot: Option<u64> = .None
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = .Some(i)
+            last_dot = .None
+        } else if b == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    let .Some(dot) = last_dot else { return "" }
+    let base_start = match last_sep {
+        .Some(sep) => sep + 1
+        .None => 0
+    }
+    // Leading dot on a hidden file (`.bashrc`) is not an extension.
+    if dot <= base_start { return "" }
+    ascii_lower_str(path[dot..path.len()].clone())
+}
+
+/// Returns the final path component (file name) after `/` or `\`.
+pub fn path_basename(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            start = i + 1
+        }
+    }
+    path[start..path.len()].clone()
+}
+
+/// Returns the parent directory of `path`, or `""` when none.
+pub fn path_dirname(path: str) -> str {
+    let last_sep: Option<u64> = .None
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = .Some(i)
+        }
+    }
+    match last_sep {
+        .Some(sep) => path[0..sep].clone()
+        .None => ""
+    }
+}
+
+/// Returns the file name without its extension.
+pub fn path_stem(path: str) -> str {
+    let name = path_basename(path)
+    let ext = path_ext_lower(name)
+    if ext.is_empty() { return name }
+    name[0..(name.len() - ext.len())].clone()
+}
+
+/// Joins two path segments with `/` (preserving existing separators when empty).
+pub fn path_join(dir: str, name: str) -> str {
+    if dir.is_empty() { return name.clone() }
+    if name.is_empty() { return dir.clone() }
+    let last = dir.byte(dir.len() - 1)
+    if last == '/' || last == '\\' {
+        "$dir$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+/// Maps `/mnt/c/...` back to `C:\...` for reporting (foobar uses `file://`).
+pub fn wsl_to_windows(path: str) -> str {
+    if path.starts_with("/mnt/") && path.len() > 5 {
+        let drive = ascii_upper_byte(path.byte(5))
+        if is_ascii_alpha(drive) && (path.len() == 6 || path.byte(6) == '/') {
+            let out = std.bytes.Bytes.with_capacity(path.len())
+            out.push_byte(drive)
+            out.push_byte(':')
+            let rest = path[6..path.len()]
+            for i in 0..rest.len() {
+                let b = rest.byte(i)
+                out.push_byte(if b == '/' { '\\' } else { b })
+            }
+            return out.to_str() catch { std.Malformed { .. } => path.clone() }
+        }
+    }
+    path.clone()
+}
+
+/// Maps `file://C:\...` or `C:\...` to `/mnt/c/...` for local WSL access.
+pub fn windows_to_wsl(path: str) -> str {
+    let p = if path.starts_with("file://") {
+        path[7..path.len()].clone()
+    } else {
+        path.clone()
+    }
+    let norm = p.replace("\\", "/")
+    if norm.len() >= 3 && is_ascii_alpha(norm.byte(0)) && norm.byte(1) == ':' && norm.byte(2) == '/' {
+        let drive = ascii_lower_byte(norm.byte(0))
+        let out = std.bytes.Bytes.with_capacity(norm.len() + 4)
+        out.push_str("/mnt/")
+        out.push_byte(drive)
+        out.push_str(norm[2..norm.len()])
+        return out.to_str() catch { std.Malformed { .. } => norm }
+    }
+    norm
+}
+
+priv fn is_hex_digit(b: u8) -> u8 {
+    if b < 10u8 { '0' + b } else { 'A' + (b - 10u8) }
+}
+
+priv fn is_uri_unreserved_or_safe(b: u8, safe_slash: bool) -> bool {
+    if is_ascii_alpha(b) || (b >= '0' && b <= '9') { return true }
+    if b == '-' || b == '_' || b == '.' || b == '~' { return true }
+    safe_slash && (b == '/' || b == '\\')
+}
+
+/// Percent-encodes a UTF-8 string for URLs (`quote` equivalent).
+pub fn percent_encode(s: str, safe_slash: bool, space_as_plus: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if space_as_plus && b == ' ' {
+            out.push_byte('+')
+        } else if is_uri_unreserved_or_safe(b, safe_slash) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(is_hex_digit((b >> 4) & 0x0Fu8))
+            out.push_byte(is_hex_digit(b & 0x0Fu8))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Normalizes path separators and collapses `.`/`..` segments (pure string helper).
+pub fn norm_path_str(path: str) -> str {
+    let sep = if path.contains("\\") { "\\" } else { "/" }
+    let norm = path.replace("\\", "/")
+    let abs = norm.starts_with("/")
+    let parts = norm.split("/")
+    let stack: Vec<str> = []
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if !stack.is_empty() && stack[stack.len() - 1] != ".." {
+                let _ = stack.pop() ?? ""
+            } else if !abs {
+                stack.push("..")
+            }
+        } else {
+            stack.push(part.clone())
+        }
+    }
+    let joined = std.text.join(stack, sep)
+    if abs { "$sep$joined" } else if joined.is_empty() { "." } else { joined }
+}
+
+/// Maps a Windows path to a Rekordbox-style `file://localhost/` URI.
+pub fn file_uri_for_windows_path(path: str) -> str {
+    let norm = norm_path_str(path)
+    let slash_norm = norm.replace("\\", "/")
+    let parts = slash_norm.split("/")
+    let cleaned: Vec<str> = []
+    for p in parts {
+        let item = if !p.is_empty() && p.ends_with(":") {
+            ascii_lower_str(p)
+        } else {
+            p.clone()
+        }
+        cleaned.push(percent_encode(item, true, false))
+    }
+    let uri_path = std.text.join(cleaned, "/")
+    while uri_path.starts_with("/") {
+        uri_path = uri_path[1..uri_path.len()].clone()
+    }
+    "file://localhost/$uri_path"
+}
+
+/// Extracts the drive letter (`'G:\My Drive\x'` or `'/mnt/g/x'` -> `'G'`).
+/// Returns `"?"` when no drive can be identified (relative, UNC, or bare name).
+pub fn drive_letter(path: str) -> str {
+    let p = if path.starts_with("/mnt/") {
+        wsl_to_windows(path)
+    } else {
+        path.clone()
+    }
+    let stripped = if p.starts_with("file://") {
+        p[7..p.len()].clone()
+    } else {
+        p
+    }
+    if stripped.len() > 1 && stripped.byte(1) == ':' && is_ascii_alpha(stripped.byte(0)) {
+        let out = std.bytes.Bytes.with_capacity(1)
+        out.push_byte(ascii_upper_byte(stripped.byte(0)))
+        return out.to_str() catch { std.Malformed { .. } => "?" }
+    }
+    "?"
+}
+
+/// Parses a `"c,g:"` style allow-list into `{"C", "G"}`.
+/// Non-letter entries are dropped so typos narrow rather than widen the guard.
+pub fn parse_allow_drives(spec: Option<str>) -> Set<str> {
+    let letters: Set<str> = Set.new()
+    let .Some(raw) = spec else { return letters }
+    for part in raw.split(",") {
+        let d = part.trim()
+        while d.ends_with(":") {
+            d = d[0..(d.len() - 1)].trim()
+        }
+        let up = ascii_upper_str(d)
+        if up.len() == 1 && is_ascii_alpha(up.byte(0)) {
+            let _ = letters.insert(move up)
+        }
+    }
+    letters
+}
+
+/// True only when `path` sits on a drive in `allow` (`"?"` is always denied).
+pub fn path_allowed(path: str, allow: Set<str>) -> bool {
+    let drive = drive_letter(path)
+    drive != "?" && allow.contains(drive)
+}

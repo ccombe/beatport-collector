@@ -1,0 +1,526 @@
+/// Tag backend port and container adapters (ID3v2, Vorbis/FLAC, MP4/M4A).
+///
+/// Callers (tagger, enrich, catalog, cli) only see logical frame names
+/// (`artist`/`title`/`album`/`genre`/`date`/`bpm`/`key`/`label`/`isrc`) and
+/// container-agnostic operations.
+namespace beatport_collector
+
+pub const TEXT_FRAMES: [str; 9] = [
+    "artist"
+    "title"
+    "album"
+    "genre"
+    "date"
+    "bpm"
+    "key"
+    "label"
+    "isrc"
+]
+
+pub const AUDIO_EXTENSIONS: [str; 6] = [
+    ".aif"
+    ".aiff"
+    ".flac"
+    ".m4a"
+    ".mp3"
+    ".wav"
+]
+
+priv const JUNK_DOMAINS: [str; 6] = [
+    "myfreemp3.vip"
+    "electronicfresh.com"
+    "djsoundtop.com"
+    "myfreemp3"
+    "electronicfresh"
+    "djsoundtop"
+]
+
+priv const URL_TLDS: [str; 8] = [
+    ".com", ".vip", ".net", ".org", ".ru", ".to", ".info", ".biz"
+]
+
+priv fn is_host_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn is_word_ch(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// True when `value` contains an HTTP URL, `www.`, or bare domain TLD.
+pub fn contains_url(value: str) -> bool {
+    let low = ascii_lower_str(value)
+    if low.contains("http://") || low.contains("https://") || low.contains("www.") {
+        return true
+    }
+    for tld in URL_TLDS {
+        let from: u64 = 0
+        while from + tld.len() <= low.len() {
+            let pos = low.find_from(tld, from) catch { NotFound { .. } => break }
+            let end = pos + tld.len()
+            let right_ok = end == low.len() || !is_word_ch(low.byte(end))
+            let left_ok = pos > 0 && is_host_char(low.byte(pos - 1))
+            if left_ok && right_ok { return true }
+            from = pos + 1
+        }
+    }
+    false
+}
+
+/// Strips URLs from a string for search-only cleaning (`URL_RE.sub("", s)`).
+pub fn strip_urls(value: str) -> str {
+    let parts = value.split(" ")
+    let kept: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() && !contains_url(p) {
+            kept.push(p.clone())
+        }
+    }
+    std.text.join(kept, " ")
+}
+
+/// Returns `Some(cut_index)` when `value` ends with whitespace + optional `(` + `1\d\d` + optional `)`.
+priv fn trailing_bpm_cut(value: str) -> Option<u64> {
+    let end = value.len()
+    while end > 0 && (value.byte(end - 1) == ' ' || value.byte(end - 1) == '\t') {
+        end -= 1
+    }
+    if end < 4 { return .None }
+    let has_close = value.byte(end - 1) == ')'
+    let num_end = if has_close { end - 1 } else { end }
+    if num_end < 3 { return .None }
+    let d0 = value.byte(num_end - 3)
+    let d1 = value.byte(num_end - 2)
+    let d2 = value.byte(num_end - 1)
+    if d0 != '1' || !(d1 >= '0' && d1 <= '9') || !(d2 >= '0' && d2 <= '9') {
+        return .None
+    }
+    let start = num_end - 3
+    if start > 0 && value.byte(start - 1) == '(' {
+        start -= 1
+    }
+    if start == 0 || (value.byte(start - 1) != ' ' && value.byte(start - 1) != '\t') {
+        return .None
+    }
+    while start > 0 && (value.byte(start - 1) == ' ' || value.byte(start - 1) == '\t') {
+        start -= 1
+    }
+    .Some(start)
+}
+
+/// Strips a trailing ` 128` / ` (128)` BPM number (search-only cleaning).
+pub fn strip_trailing_bpm(value: str) -> str {
+    match trailing_bpm_cut(value) {
+        .Some(cut) => value[0..cut].trim()
+        .None => value.trim()
+    }
+}
+
+/// True when `value` repeats `(extended mix)` or `(original mix)` back-to-back.
+priv fn has_doubled_mix(low: str) -> bool {
+    let pats: [str; 2] = ["(extended mix)", "(original mix)"]
+    for pat in pats {
+        let from: u64 = 0
+        while from + pat.len() <= low.len() {
+            let pos = low.find_from(pat, from) catch { NotFound { .. } => break }
+            let after = pos + pat.len()
+            while after < low.len() && (low.byte(after) == ' ' || low.byte(after) == '\t') {
+                after += 1
+            }
+            if after + pat.len() <= low.len() && low[after..(after + pat.len())] == pat {
+                return true
+            }
+            from = pos + 1
+        }
+    }
+    false
+}
+
+/// Checks a tag value for promo junk. Returns `(is_junk, reason)`.
+pub fn is_junk_value(value: str) -> (bool, str) {
+    if value.is_empty() { return (false, "") }
+    let v = value.trim()
+    if contains_url(v) {
+        let low = ascii_lower_str(v)
+        for d in JUNK_DOMAINS {
+            if low.contains(d) {
+                return (true, "promo-domain:$d")
+            }
+        }
+        return (true, "url")
+    }
+    if trailing_bpm_cut(v) is .Some(_) {
+        return (true, "trailing-bpm")
+    }
+    if has_doubled_mix(ascii_lower_str(v)) {
+        return (true, "doubled-mix")
+    }
+    (false, "")
+}
+
+/// True when an existing tag value survives: no overwrite and legit content.
+pub fn keep_existing(existing: str, overwrite: bool) -> bool {
+    if overwrite || existing.is_empty() { return false }
+    let (junk, _) = is_junk_value(existing)
+    !junk
+}
+
+/// Container family routing for audio tag backends.
+@derive(Copy, Eq, Show)
+pub enum BackendKind {
+    Id3
+    Vorbis
+    Mp4
+}
+
+/// Adapter lookup by file extension (`.None` = unsupported container).
+pub fn backend_for(path: str) -> Option<BackendKind> {
+    match path_ext_lower(path) {
+        ".mp3" | ".wav" | ".aiff" | ".aif" => .Some(.Id3)
+        ".flac" => .Some(.Vorbis)
+        ".m4a" => .Some(.Mp4)
+        _ => .None
+    }
+}
+
+/// True when `path` has a supported audio extension.
+pub fn is_audio_path(path: str) -> bool {
+    backend_for(path).is_some()
+}
+
+/// Logical key -> ID3v2 frame ID.
+priv fn id3_fid_for(key: str) -> str {
+    match key {
+        "artist" => "TPE1"
+        "title" => "TIT2"
+        "album" => "TALB"
+        "genre" => "TCON"
+        "date" => "TDRC"
+        "bpm" => "TBPM"
+        "key" => "TKEY"
+        "label" => "TPUB"
+        "isrc" => "TSRC"
+        _ => ""
+    }
+}
+
+/// Logical key -> Vorbis comment field name.
+priv fn vorbis_field_for(key: str) -> str {
+    match key {
+        "label" => "organization"
+        _ => key.clone()
+    }
+}
+
+priv fn read_id3_container(path: str, file: [u8]) -> Id3Tag fails { AudioTagError } {
+    match path_ext_lower(path) {
+        ".wav" => {
+            let (tag, _) = read_wav_id3(file)?
+            tag
+        }
+        ".aiff" | ".aif" => {
+            let (tag, _) = read_aiff_id3(file)?
+            tag
+        }
+        _ => {
+            let (tag, _) = parse_id3_bytes(file)
+            tag
+        }
+    }
+}
+
+priv fn write_id3_container(path: str, orig: [u8], tag: Id3Tag, version: u8) -> Vec<u8> fails { AudioTagError } {
+    let encoded = encode_id3_bytes(tag, version)
+    match path_ext_lower(path) {
+        ".wav" => write_wav_id3(orig, encoded.view_of())?
+        ".aiff" | ".aif" => write_aiff_id3(orig, encoded.view_of())?
+        _ => {
+            let (_, consumed) = parse_id3_bytes(orig)
+            let out = std.bytes.Bytes.with_capacity(encoded.len() + (orig.len() - consumed))
+            out.push_bytes(encoded.view_of())
+            out.push_bytes(orig[consumed..orig.len()])
+            std.bytes.Bytes.into_vec(move out)
+        }
+    }
+}
+
+priv fn vorbis_lookup(comments: [(str, str)], field: str) -> str {
+    for (k, v) in comments {
+        if k == field { return v.clone() }
+    }
+    ""
+}
+
+priv fn vorbis_set(mut comments: Vec<(str, str)>, field: str, val: str) {
+    let kept: Vec<(str, str)> = []
+    for (k, v) in comments {
+        if k != field {
+            kept.push((k.clone(), v.clone()))
+        }
+    }
+    kept.push((field.clone(), val.clone()))
+    comments = kept
+}
+
+/// Reads logical tags (`artist`/`title`/`album`/`genre`/`date`/`bpm`/`key`/`label`/`isrc`).
+/// Returns an empty map if unreadable or unsupported.
+pub fn backend_read_tags(kind: BackendKind, path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return out }
+    let view = raw.view_of()
+    match kind {
+        .Id3 => {
+            let tag = read_id3_container(path, view) catch { AudioTagError { .. } => return out }
+            for k in TEXT_FRAMES {
+                let fid = id3_fid_for(k)
+                let val = tag.get_text(fid)
+                // Also fall back to TYER when TDRC is absent for legacy ID3v2.3 files.
+                let final_val = if k == "date" && val.is_empty() {
+                    tag.get_text("TYER")
+                } else {
+                    val
+                }
+                out.insert(k.clone(), final_val)
+            }
+        }
+        .Vorbis => {
+            let meta = read_flac_meta(view) catch { AudioTagError { .. } => return out }
+            for k in TEXT_FRAMES {
+                out.insert(k.clone(), vorbis_lookup(meta.comments.view_of(), vorbis_field_for(k)))
+            }
+        }
+        .Mp4 => {
+            let meta = read_mp4_meta(view) catch { AudioTagError { .. } => return out }
+            for k in TEXT_FRAMES {
+                let atom = mp4_atom_name(k)
+                out.insert(k.clone(), meta.first_text(atom))
+            }
+        }
+    }
+    out
+}
+
+/// Reads raw catalog tags (includes `album_artist`, `tracknumber`, and `duration` seconds).
+pub fn read_file_catalog_tags(path: str) -> (Map<str, str>, f64) needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let .Some(kind) = backend_for(path) else { return (out, 0.0) }
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return (out, 0.0) }
+    let view = raw.view_of()
+    let dur = audio_duration_from_bytes(path_ext_lower(path), view) ?? 0.0
+    match kind {
+        .Id3 => {
+            let tag = read_id3_container(path, view) catch { AudioTagError { .. } => return (out, dur) }
+            for k in TEXT_FRAMES {
+                let fid = id3_fid_for(k)
+                let v = tag.get_text(fid)
+                out.insert(k.clone(), if k == "date" && v.is_empty() { tag.get_text("TYER") } else { v })
+            }
+            out.insert("album_artist", tag.get_text("TPE2"))
+            out.insert("tracknumber", tag.get_text("TRCK"))
+        }
+        .Vorbis => {
+            let meta = read_flac_meta(view) catch { AudioTagError { .. } => return (out, dur) }
+            for k in TEXT_FRAMES {
+                out.insert(k.clone(), vorbis_lookup(meta.comments.view_of(), vorbis_field_for(k)))
+            }
+            out.insert("album_artist", vorbis_lookup(meta.comments.view_of(), "albumartist"))
+            out.insert("tracknumber", vorbis_lookup(meta.comments.view_of(), "tracknumber"))
+        }
+        .Mp4 => {
+            let meta = read_mp4_meta(view) catch { AudioTagError { .. } => return (out, dur) }
+            for k in TEXT_FRAMES {
+                out.insert(k.clone(), meta.first_text(mp4_atom_name(k)))
+            }
+            out.insert("album_artist", meta.first_text("aART"))
+            out.insert("tracknumber", "")
+        }
+    }
+    (out, dur)
+}
+
+/// True when usable cover art is already embedded.
+pub fn backend_has_artwork(kind: BackendKind, path: str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return false }
+    let view = raw.view_of()
+    match kind {
+        .Id3 => {
+            let tag = read_id3_container(path, view) catch { AudioTagError { .. } => return false }
+            tag.apic_count() > 0
+        }
+        .Vorbis => {
+            let meta = read_flac_meta(view) catch { AudioTagError { .. } => return false }
+            !meta.pictures.is_empty()
+        }
+        .Mp4 => {
+            let meta = read_mp4_meta(view) catch { AudioTagError { .. } => return false }
+            meta.covr_count() > 0
+        }
+    }
+}
+
+/// Returns `(frame_id_set, picture_count)` for verify-replace loss checks.
+pub fn backend_post_ids(kind: BackendKind, path: str) -> (Set<str>, u64) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return (Set.new(), 0) }
+    let view = raw.view_of()
+    match kind {
+        .Id3 => {
+            let tag = read_id3_container(path, view) catch { AudioTagError { .. } => return (Set.new(), 0) }
+            (tag.frame_ids(), tag.apic_count())
+        }
+        .Vorbis => {
+            let meta = read_flac_meta(view) catch { AudioTagError { .. } => return (Set.new(), 0) }
+            let ids: Set<str> = Set.new()
+            for (k, _) in meta.comments {
+                let _ = ids.insert(k.clone())
+            }
+            (ids, meta.pictures.len())
+        }
+        .Mp4 => {
+            let meta = read_mp4_meta(view) catch { AudioTagError { .. } => return (Set.new(), 0) }
+            (meta.keys(), meta.covr_count())
+        }
+    }
+}
+
+/// Provenance frame ID written by each backend (exempt from loss checks).
+pub fn backend_artifact_id(kind: BackendKind) -> str {
+    match kind {
+        .Id3 => "TXXX:BEATPORT_ENRICHED"
+        .Vorbis => "beatport_enriched"
+        .Mp4 => "----:com.apple.iTunes:BEATPORT_ENRICHED"
+    }
+}
+
+/// Prefix for front-cover frame IDs that this backend may replace, or `.None`.
+pub fn backend_replaceable_art_prefix(kind: BackendKind) -> Option<str> {
+    match kind {
+        .Id3 => .Some("APIC:")
+        .Vorbis | .Mp4 => .None
+    }
+}
+
+/// True when saving at the preferred revision (ID3v2.3) can drop frames a v2.4 source had.
+pub fn backend_repairs_dropped_frames(kind: BackendKind) -> bool {
+    kind is .Id3
+}
+
+/// Writes text frame updates to `path` (additive unless `overwrite`).
+pub fn backend_write_updates(kind: BackendKind, path: str, updates: Map<str, str>, overwrite: bool) needs { std.sys.Fs } fails { AudioTagError, std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let view = raw.view_of()
+    let updated_bytes = match kind {
+        .Id3 => {
+            let tag = read_id3_container(path, view)?
+            for k in updates.keys_view() {
+                let fid = id3_fid_for(k)
+                if fid.is_empty() { continue }
+                let val = updates.lookup(k) ?? ""
+                if keep_existing(tag.get_text(fid), overwrite) { continue }
+                tag.set_text(fid, val, 3u8)
+            }
+            tag.set_txxx("BEATPORT_ENRICHED", "1", 3u8)
+            write_id3_container(path, view, tag, 3u8)?
+        }
+        .Vorbis => {
+            let meta = read_flac_meta(view)?
+            for k in updates.keys_view() {
+                let field = vorbis_field_for(k)
+                let val = updates.lookup(k) ?? ""
+                if keep_existing(vorbis_lookup(meta.comments.view_of(), field), overwrite) { continue }
+                vorbis_set(mut meta.comments, field, val)
+            }
+            vorbis_set(mut meta.comments, "beatport_enriched", "1")
+            write_flac_meta(view, meta)?
+        }
+        .Mp4 => {
+            let meta = read_mp4_meta(view)?
+            for k in updates.keys_view() {
+                let val = updates.lookup(k) ?? ""
+                if k == "bpm" {
+                    if !overwrite && !meta.first_text("tmpo").is_empty() { continue }
+                    let bpm = std.num.parse_u16(val) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+                    meta.set_atom("tmpo", ['t', 'm', 'p', 'o'], make_mp4_tmpo_atom(bpm))
+                } else if k == "key" || k == "label" || k == "isrc" {
+                    let atom_key = mp4_atom_name(k)
+                    if keep_existing(meta.first_text(atom_key), overwrite) { continue }
+                    let name = match k {
+                        "key" => "initialkey"
+                        "label" => "LABEL"
+                        _ => "ISRC"
+                    }
+                    meta.set_atom(atom_key, ['-', '-', '-', '-'], make_mp4_freeform_atom("com.apple.iTunes", name, val))
+                } else {
+                    let atom_key = mp4_atom_name(k)
+                    if keep_existing(meta.first_text(atom_key), overwrite) { continue }
+                    let fourcc = mp4_atom_fourcc(k)
+                    meta.set_atom(atom_key, fourcc, make_mp4_text_atom(fourcc, val))
+                }
+            }
+            meta.set_atom(
+                "----:com.apple.iTunes:BEATPORT_ENRICHED",
+                ['-', '-', '-', '-'],
+                make_mp4_freeform_atom("com.apple.iTunes", "BEATPORT_ENRICHED", "1"),
+            )
+            write_mp4_meta(view, meta)?
+        }
+    }
+    std.sys.Fs.write(path, updated_bytes)?
+}
+
+/// Re-saves an ID3 file at v2.4 so frames dropped during a v2.3 downgrade survive.
+pub fn backend_restore_frames(kind: BackendKind, path: str) needs { std.sys.Fs } fails { AudioTagError, std.sys.IoError } {
+    if !(kind is .Id3) { return }
+    let raw = std.sys.Fs.read(path)?
+    let view = raw.view_of()
+    let tag = read_id3_container(path, view)?
+    let updated_bytes = write_id3_container(path, view, tag, 4u8)?
+    std.sys.Fs.write(path, updated_bytes)?
+}
+
+/// Embeds front cover artwork; replaces existing front cover only when `replace` is true.
+pub fn backend_write_artwork(kind: BackendKind, path: str, data: [u8], mime: str, replace: bool) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return false }
+    let view = raw.view_of()
+    let updated_bytes = match kind {
+        .Id3 => {
+            let tag = read_id3_container(path, view) catch { AudioTagError { .. } => return false }
+            tag.add_apic(data, mime, "Cover", 3u8, replace, 3u8)
+            write_id3_container(path, view, tag, 3u8) catch { AudioTagError { .. } => return false }
+        }
+        .Vorbis => {
+            let meta = read_flac_meta(view) catch { AudioTagError { .. } => return false }
+            let pics: Vec<AudioPicture> = []
+            if replace {
+                for p in meta.pictures {
+                    if p.pic_type != 3u8 {
+                        pics.push(AudioPicture { pic_type: p.pic_type, mime: p.mime.clone(), desc: p.desc.clone(), data: p.data.clone() })
+                    }
+                }
+            } else {
+                for p in meta.pictures {
+                    pics.push(AudioPicture { pic_type: p.pic_type, mime: p.mime.clone(), desc: p.desc.clone(), data: p.data.clone() })
+                }
+            }
+            let copied: Vec<u8> = Vec.with_capacity(data.len())
+            for b in data { copied.push(b) }
+            pics.push(AudioPicture { pic_type: 3u8, mime: mime.clone(), desc: "Cover", data: copied })
+            meta.pictures = pics
+            write_flac_meta(view, meta) catch { AudioTagError { .. } => return false }
+        }
+        .Mp4 => {
+            let meta = read_mp4_meta(view) catch { AudioTagError { .. } => return false }
+            let covers: Vec<(Vec<u8>, bool)> = if replace { [] } else { meta.covr_covers() }
+            let copied: Vec<u8> = Vec.with_capacity(data.len())
+            for b in data { copied.push(b) }
+            covers.push((copied, mime == "image/png"))
+            meta.set_atom("covr", ['c', 'o', 'v', 'r'], make_mp4_covr_atom(covers.view_of()))
+            write_mp4_meta(view, meta) catch { AudioTagError { .. } => return false }
+        }
+    }
+    try {
+        std.sys.Fs.write(path, updated_bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

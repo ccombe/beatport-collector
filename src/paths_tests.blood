@@ -1,0 +1,49 @@
+/// Tests for Windows/WSL/URI path translation and the drive allow-list.
+namespace beatport_collector
+
+test "paths wsl_to_windows maps mnt drive paths" {
+    assert wsl_to_windows("/mnt/c/Music/track.mp3") == "C:\\Music\\track.mp3"
+    assert wsl_to_windows("/mnt/g/My Drive/set.flac") == "G:\\My Drive\\set.flac"
+    assert wsl_to_windows("/home/chris/track.mp3") == "/home/chris/track.mp3"
+    assert wsl_to_windows("/mnt/c") == "C:"
+}
+
+test "paths windows_to_wsl maps drive and file uri" {
+    assert windows_to_wsl("C:\\Music\\track.mp3") == "/mnt/c/Music/track.mp3"
+    assert windows_to_wsl("file://G:\\My Drive\\a.wav") == "/mnt/g/My Drive/a.wav"
+    assert windows_to_wsl("/mnt/d/x.mp3") == "/mnt/d/x.mp3"
+}
+
+test "paths file_uri_for_windows_path encodes spaces and lowercases drive" {
+    let uri = file_uri_for_windows_path("C:\\My Music\\Track #1.mp3")
+    assert uri == "file://localhost/c%3A/My%20Music/Track%20%231.mp3"
+}
+
+test "paths drive_letter and allow list guard" {
+    assert drive_letter("G:\\My Drive\\x.mp3") == "G"
+    assert drive_letter("/mnt/g/x.mp3") == "G"
+    assert drive_letter("file://c:\\a.mp3") == "C"
+    assert drive_letter("relative/a.mp3") == "?"
+    assert drive_letter("\\\\server\\share\\a.mp3") == "?"
+    assert drive_letter("track.mp3") == "?"
+
+    let allow = parse_allow_drives(.Some("c, g:, invalid, ?"))
+    assert allow.contains("C")
+    assert allow.contains("G")
+    assert allow.len() == 2
+    assert path_allowed("C:\\Music\\a.mp3", allow)
+    assert path_allowed("/mnt/g/a.flac", allow)
+    assert !path_allowed("D:\\a.mp3", allow)
+    assert !path_allowed("relative.mp3", allow)
+    assert !path_allowed("\\\\nas\\music\\a.mp3", allow)
+}
+
+test "paths ext stem basename dirname" {
+    assert path_ext_lower("/a/b/Track.FLAC") == ".flac"
+    assert path_ext_lower("/a/b/.hidden") == ""
+    assert path_ext_lower("noext") == ""
+    assert path_basename("C:\\Music\\Song.mp3") == "Song.mp3"
+    assert path_dirname("/a/b/Song.mp3") == "/a/b"
+    assert path_stem("/a/b/Song.mp3") == "Song"
+    assert path_join("dir", "file.mp3") == "dir/file.mp3"
+}

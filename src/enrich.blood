@@ -1,0 +1,430 @@
+/// Enrichment waterfall: Beatport -> MusicBrainz -> Discogs -> verify-replace.
+namespace beatport_collector
+
+/// Outcome status for enriching one audio file.
+@derive(Copy, Eq, Show)
+pub enum EnrichStatus {
+    Matched
+    Skipped
+    Error
+    Ambiguous
+    NoCandidates
+    Stuck
+    VerifyFailed
+}
+
+pub fn EnrichStatus.as_wire(s: EnrichStatus) -> str {
+    match s {
+        .Matched => "matched"
+        .Skipped => "skipped"
+        .Error => "error"
+        .Ambiguous => "ambiguous"
+        .NoCandidates => "no-candidates"
+        .Stuck => "stuck"
+        .VerifyFailed => "verify-failed"
+    }
+}
+
+pub fn EnrichStatus.from_reason(reason: str, fallback: EnrichStatus) -> EnrichStatus {
+    match reason {
+        "matched" | "match" => .Matched
+        "skipped" => .Skipped
+        "error" => .Error
+        "ambiguous" => .Ambiguous
+        "no-candidates" => .NoCandidates
+        "stuck" => .Stuck
+        "verify-failed" => .VerifyFailed
+        _ => fallback
+    }
+}
+
+/// Write policy bundled across enrichment and fallback calls.
+pub struct WriteMode {
+    pub dry_run: bool = true
+    pub overwrite: bool = false
+    pub art_overwrite: bool = false
+    pub fields: Option<Set<str>> = .None
+}
+
+/// Result of enriching a single local audio file.
+pub struct EnrichResult {
+    pub path: str
+    pub artist: str = ""
+    pub title: str = ""
+    pub status: EnrichStatus = .NoCandidates
+    pub beatport_id: i64 = 0
+    pub beatport_date: str = ""
+    pub plan: Option<TagReport> = .None
+    pub applied: Option<TagReport> = .None
+    pub source: str = "beatport"
+    pub snapshot_json: str = ""
+}
+
+/// Serializes one `EnrichResult` for `--json` output.
+pub fn EnrichResult.to_summary_json(r: EnrichResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"path\":")
+    std.json.push_str_with(mut out, r.path, std.json.PutStrOptions {})
+    out.push_str(",\"artist\":")
+    std.json.push_str_with(mut out, r.artist, std.json.PutStrOptions {})
+    out.push_str(",\"title\":")
+    std.json.push_str_with(mut out, r.title, std.json.PutStrOptions {})
+    out.push_str(",\"status\":")
+    std.json.push_str_with(mut out, EnrichStatus.as_wire(r.status), std.json.PutStrOptions {})
+    out.push_str(",\"source\":")
+    std.json.push_str_with(mut out, r.source, std.json.PutStrOptions {})
+    out.push_str(",\"beatport_id\":${r.beatport_id},\"beatport_date\":")
+    std.json.push_str_with(mut out, r.beatport_date, std.json.PutStrOptions {})
+    out.push_str(",\"updates\":{")
+    if r.plan is .Some(p) {
+        let first = true
+        for k in p.updates.keys_view() {
+            if !first { out.push_byte(',') }
+            first = false
+            std.json.push_str_with(mut out, k, std.json.PutStrOptions {})
+            out.push_byte(':')
+            std.json.push_str_with(mut out, p.updates.lookup(k) ?? "", std.json.PutStrOptions {})
+        }
+    }
+    out.push_str("},\"applied\":[")
+    if r.applied is .Some(a) {
+        for i in 0..a.updated.len() {
+            if i > 0 { out.push_byte(',') }
+            std.json.push_str_with(mut out, a.updated[i], std.json.PutStrOptions {})
+        }
+    }
+    out.push_str("],\"error\":")
+    let err_str = match r.applied { .Some(a) => a.error.clone(), .None => "" }
+    std.json.push_str_with(mut out, err_str, std.json.PutStrOptions {})
+    out.push_byte('}')
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Strips promo junk for search queries only (never written to files).
+pub fn clean_query(title: str, artist: str = "") -> str {
+    let q = strip_trailing_bpm(strip_urls(title))
+    if !artist.is_empty() {
+        let prefix = ascii_lower_str(artist.trim())
+        let qlo = ascii_lower_str(q)
+        if qlo.starts_with("$prefix - ") {
+            q = q[(prefix.len() + 3)..q.len()].trim()
+        } else if qlo.starts_with("$prefix \u{2013} ") {
+            q = q[(prefix.len() + 5)..q.len()].trim()
+        }
+    }
+    if q.is_empty() { title.trim() } else { q }
+}
+
+priv fn clean_artist_query(artist: str) -> str {
+    let cleaned = strip_trailing_bpm(strip_urls(artist))
+    if cleaned.is_empty() { artist.clone() } else { cleaned }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn strip_leading_track_num(stem: str) -> str {
+    let i: u64 = 0
+    while i < stem.len() {
+        let dstart = i
+        let dcount: u64 = 0
+        while i < stem.len() && is_ascii_digit(stem.byte(i)) && dcount < 3 {
+            i += 1
+            dcount += 1
+        }
+        if dcount == 0 { return stem[dstart..stem.len()].trim() }
+        let sstart = i
+        while i < stem.len() && (stem.byte(i) == '-' || stem.byte(i) == '_' || stem.byte(i) == '.' || stem.byte(i) == ' ' || stem.byte(i) == '\t') {
+            i += 1
+        }
+        if i == sstart { return stem[dstart..stem.len()].trim() }
+    }
+    stem.trim()
+}
+
+/// Fallback `(artist, title)` from `"04 - Artist - Title.mp3"` filenames.
+pub fn guess_from_filename(path: str) -> (str, str) {
+    let stem = strip_leading_track_num(path_stem(path))
+    if (try stem.find(" - ")) is .Ok(pos) {
+        (stem[0..pos].trim(), stem[(pos + 3)..stem.len()].trim())
+    } else {
+        ("", stem)
+    }
+}
+
+/// Fallback artist from parent folder (`"Byen/03 - Fanfatas.wav"`).
+pub fn guess_from_folder(path: str, title: str) -> (str, str) {
+    let parent = path_basename(path_dirname(path))
+    let lo = ascii_lower_str(parent)
+    if parent.is_empty() || lo == "unknownartist" || lo == "unknownalbum" || contains_url(parent) || title.is_empty() {
+        return ("", title.clone())
+    }
+    (parent.trim(), title.clone())
+}
+
+/// Extracts leading Beatport track ID from filenames (`"14365163_Title_Mix.wav"`).
+pub fn guess_beatport_id(path: str) -> (i64, str) {
+    let stem = path_stem(path).trim()
+    let i: u64 = 0
+    while i < stem.len() && is_ascii_digit(stem.byte(i)) { i += 1 }
+    if i < 6 || i >= stem.len() { return (0, "") }
+    let sep = stem.byte(i)
+    if sep != '_' && sep != '.' && sep != ' ' && sep != '-' { return (0, "") }
+    let id = std.num.parse_i64(stem[0..i].clone()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return (0, "")
+    }
+    let rest = strip_leading_track_num(stem[(i + 1)..stem.len()].clone()).replace("_", " ")
+    (id, rest)
+}
+
+/// Splits multi-artist strings for Beatport API queries (word-boundary safe so `Defeater` stays intact).
+pub fn split_artists_for_query(artist: str) -> Vec<str> {
+    let s = artist.clone()
+    let seps: [str; 12] = [", ", "; ", " & ", " + ", " x ", " X ", " vs. ", " vs ", " feat. ", " feat ", " ft. ", " / "]
+    for sep in seps {
+        s = s.replace(sep, "\u{0000}")
+    }
+    s = s.replace(",", "\u{0000}").replace(";", "\u{0000}").replace("&", "\u{0000}")
+    let out: Vec<str> = []
+    for part in s.split("\u{0000}") {
+        let p = part.trim()
+        while !p.is_empty() && (p.starts_with("-") || p.starts_with("_") || p.starts_with(",")) {
+            p = p[1..p.len()].trim()
+        }
+        while !p.is_empty() && (p.ends_with("-") || p.ends_with("_") || p.ends_with(",")) {
+            p = p[0..(p.len() - 1)].trim()
+        }
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
+priv fn resolve_identity(path: str, cur: Map<str, str>) -> Option<(str, str)> {
+    let artist = cur.lookup("artist") ?? ""
+    let title = cur.lookup("title") ?? ""
+    if !artist.is_empty() && !title.is_empty() { return .Some((artist, title)) }
+    let (ga, gt) = guess_from_filename(path)
+    if !ga.is_empty() && !gt.is_empty() { return .Some((ga, gt)) }
+    let seed_title = if gt.is_empty() { title } else { gt }
+    let (fa, ft) = guess_from_folder(path, seed_title)
+    if fa.is_empty() || ft.is_empty() { return .None }
+    .Some((fa, ft))
+}
+
+priv fn passing_candidates(cands: [CatalogTrack], duration_ms: Option<u64>, gate_title: str) -> Vec<CatalogTrack> {
+    if cands.is_empty() { return [] }
+    if gate_title.is_empty() {
+        within_duration(cands, duration_ms)
+    } else {
+        title_agreeing(cands, gate_title, duration_ms)
+    }
+}
+
+priv fn try_queries(
+    token: str,
+    queries: [(str, str, str)],
+    delay_secs: f64,
+    duration_ms: Option<u64>,
+    mut seen: Set<str>,
+    gate_title: bool,
+) -> Vec<CatalogTrack> needs { http.Client, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    for (sa, st, sm) in queries {
+        let key = "$sa\u{0000}$st\u{0000}$sm"
+        if seen.contains(key) { continue }
+        let _ = seen.insert(key)
+        let cands = search_catalog_tracks(token, sa, st, sm, 10, delay_secs)?
+        let good = passing_candidates(cands.view_of(), duration_ms, if gate_title { st } else { "" })
+        if !good.is_empty() { return good }
+    }
+    []
+}
+
+/// Plans (and optionally applies) a resolved `CatalogTrack` match without API calls.
+pub fn apply_match(
+    path: str,
+    artist: str,
+    title: str,
+    best: CatalogTrack,
+    mode: WriteMode,
+) -> EnrichResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let bp_tags = best.to_tag_updates()
+    let plan = plan_updates(path, bp_tags, best.artwork_url, mode.overwrite, mode.art_overwrite, mode.fields)
+    let dry_report = apply_plan(plan, true)
+    if mode.dry_run {
+        return EnrichResult {
+            path: path.clone()
+            artist: artist.clone()
+            title: title.clone()
+            status: .Matched
+            beatport_id: best.id
+            beatport_date: best.publish_date.clone()
+            plan: .Some(dry_report)
+            snapshot_json: best.to_cache_json()
+        }
+    }
+    let art_bytes: Option<(Vec<u8>, str)> = if plan.will_embed_artwork && !plan.artwork_url.is_empty() {
+        fetch_artwork(plan.artwork_url)
+    } else {
+        .None
+    }
+    let applied_report = apply_plan(plan, false, art_bytes)
+    let status: EnrichStatus = if !applied_report.error.is_empty() { .VerifyFailed } else { .Matched }
+    EnrichResult {
+        path: path.clone()
+        artist: artist.clone()
+        title: title.clone()
+        status
+        beatport_id: best.id
+        beatport_date: best.publish_date.clone()
+        plan: .Some(dry_report)
+        applied: .Some(applied_report)
+        snapshot_json: best.to_cache_json()
+    }
+}
+
+/// Enriches one local audio file through Beatport -> MusicBrainz -> Discogs.
+/// Returns `.None` when there is nothing to do (unsupported, missing, or already complete).
+pub fn enrich_one(
+    token: str,
+    raw_path: str,
+    mode: WriteMode,
+    delay_secs: f64 = SEARCH_DELAY_SECONDS,
+    force: bool = false,
+    discogs_token: str = "",
+) -> Option<EnrichResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let path = if (raw_path.contains(":") || raw_path.starts_with("file://")) && !(std.sys.Fs.exists(raw_path) ?? false) {
+        windows_to_wsl(raw_path)
+    } else {
+        raw_path.clone()
+    }
+    if !is_audio_path(path) || !(std.sys.Fs.exists(path) ?? false) {
+        return .None
+    }
+    let (needs_work, _) = is_missing_key_tags(path)
+    if !needs_work && !force { return .None }
+    let cur = current_tags(path)
+    let .Some((artist, title)) = resolve_identity(path, cur) else {
+        return .Some(EnrichResult {
+            path
+            artist: cur.lookup("artist") ?? ""
+            title: cur.lookup("title") ?? ""
+            status: .Skipped
+        })
+    }
+    let full = clean_query(title, artist)
+    let (base, mix) = split_mix(full)
+    let dur_ms: Option<u64> = match audio_duration_secs(path) {
+        .Some(s) if s > 0.0 => .Some((s * 1000.0).to_u64())
+        _ => .None
+    }
+    // 1. Direct Beatport ID lookup from filename (duration-gated within 10s).
+    let (bp_id, _) = guess_beatport_id(path)
+    let direct: Option<CatalogTrack> = if bp_id > 0 && dur_ms is .Some(d) {
+        match (try fetch_track_detail(token, bp_id)).ok() {
+            .Some(ft) if ft.length_ms > 0 => {
+                let diff = if ft.length_ms >= d { ft.length_ms - d } else { d - ft.length_ms }
+                if diff <= 10000 { .Some(ft) } else { .None }
+            }
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    // 2. Beatport catalog search waterfall.
+    let best_opt: Option<CatalogTrack> = .None
+    if direct is .Some(d_tr) {
+        best_opt = .Some(d_tr)
+    }
+    let reason = if best_opt.is_some() { "match" } else { "no-candidates" }
+    if best_opt.is_none() {
+        let ca = clean_artist_query(artist)
+        let seen: Set<str> = Set.new()
+        let exact_qs: Vec<(str, str, str)> = [
+            (ca.clone(), base.clone(), mix.clone())
+            (ca.clone(), full.clone(), "")
+            (base.clone(), ca.clone(), mix.clone())
+        ]
+        let cands = try_queries(token, exact_qs.view_of(), delay_secs, dur_ms, mut seen, false) catch {
+            ApiError { .. } => {
+                return .Some(EnrichResult { path, artist, title, status: .Error })
+            }
+        }
+        if cands.is_empty() {
+            let esc_qs: Vec<(str, str, str)> = []
+            let names = split_artists_for_query(ca)
+            for n in names {
+                esc_qs.push((n.clone(), base.clone(), mix.clone()))
+            }
+            let no_feat = strip_feat_clause(full)
+            if !no_feat.is_empty() && no_feat != full {
+                let (sb, sm) = split_mix(no_feat)
+                for n in split_artists_for_query(ca) {
+                    esc_qs.push((n.clone(), sb.clone(), sm.clone()))
+                }
+            }
+            let in_title = split_artists_for_query(title)
+            if in_title.len() > 1 {
+                for n in in_title {
+                    esc_qs.push((n.clone(), base.clone(), ""))
+                }
+            }
+            cands = try_queries(token, esc_qs.view_of(), delay_secs, dur_ms, mut seen, true) catch {
+                ApiError { .. } => {
+                    return .Some(EnrichResult { path, artist, title, status: .Error })
+                }
+            }
+        }
+        let (picked, r) = pick_best(cands.view_of(), dur_ms)
+        best_opt = picked
+        reason = r
+    }
+    if best_opt is .Some(best) {
+        return .Some(apply_match(path, artist, title, best, mode))
+    }
+    // 3. MusicBrainz fallback (release/date/label only — never genre).
+    if mb_search_recording(artist, title, 5, dur_ms) is .Some(mb) {
+        if !mb.release.is_empty() || !mb.date.is_empty() || !mb.label.is_empty() {
+            let track = mb.to_track(artist, title)
+            let res = apply_match(path, artist, title, track, mode)
+            res.source = "musicbrainz"
+            res.beatport_date = mb.date
+            return .Some(res)
+        }
+    }
+    // 4. Discogs fallback (optional, skipped quietly when DISCOGS_TOKEN unset).
+    if discogs_is_available(discogs_token) {
+        if discogs_search_release(discogs_token, artist, title, dur_ms) is .Some(dm) {
+            if !dm.release.is_empty() || !dm.date.is_empty() || !dm.genre.is_empty() {
+                let track = dm.to_track(artist, title)
+                let res = apply_match(path, artist, title, track, mode)
+                res.source = "discogs"
+                return .Some(res)
+            }
+        }
+    }
+    .Some(EnrichResult {
+        path
+        artist
+        title
+        status: EnrichStatus.from_reason(reason, .NoCandidates)
+    })
+}
+
+/// Enriches up to `limit` files sequentially.
+pub fn enrich_files(
+    token: str,
+    paths: [str],
+    limit: u64,
+    mode: WriteMode,
+    delay_secs: f64 = SEARCH_DELAY_SECONDS,
+    force: bool = false,
+    discogs_token: str = "",
+) -> Vec<EnrichResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let out: Vec<EnrichResult> = []
+    for raw in paths {
+        if limit > 0 && out.len() >= limit { break }
+        if enrich_one(token, raw, mode, delay_secs, force, discogs_token) is .Some(res) {
+            out.push(move res)
+        }
+    }
+    out
+}

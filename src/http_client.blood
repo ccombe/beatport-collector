@@ -1,0 +1,149 @@
+/// Shared HTTP transport for Beatport API v4, artwork downloads, and polite pacing.
+namespace beatport_collector
+
+pub const MAX_RETRIES: u64 = 5
+pub const MIN_GAP_SECONDS: f64 = 0.5
+pub const MAX_RETRY_AFTER_SECS: u64 = 300
+
+/// Error raised by Beatport, MusicBrainz, or Discogs HTTP calls.
+@derive(Show)
+pub struct ApiError {
+    pub status: u16 = 0u16
+    pub message: str
+}
+
+/// Draws a pseudo-random / OS-random `u64` via `std.sys.Random.bytes(8)`.
+pub fn random_u64() -> u64 needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return 0u64 }
+    if raw.len() < 8 { return 0u64 }
+    raw[0].to_u64()
+        | (raw[1].to_u64() << 8)
+        | (raw[2].to_u64() << 16)
+        | (raw[3].to_u64() << 24)
+        | (raw[4].to_u64() << 32)
+        | (raw[5].to_u64() << 40)
+        | (raw[6].to_u64() << 48)
+        | (raw[7].to_u64() << 56)
+}
+
+/// Sleeps for `base ± jitter * base` seconds using the injected clock and RNG.
+pub fn jittered_sleep(base_secs: f64, jitter: f64 = JITTER_FACTOR) needs { std.sys.Clock, std.sys.Random } {
+    if base_secs <= 0.0 { return }
+    let r = (random_u64() % 10000u64).to_f64() / 10000.0
+    let delta = base_secs * jitter
+    let secs = (base_secs - delta) + (2.0 * delta * r)
+    if secs > 0.0 {
+        let ms = (secs * 1000.0).to_i64()
+        if ms > 0 {
+            std.time.sleep(std.time.millis(ms))
+        }
+    }
+}
+
+/// Computes backoff wait in seconds, honouring `Retry-After` capped at `MAX_RETRY_AFTER_SECS`.
+pub fn retry_wait_secs(resp: http.ClientResponse, backoff_secs: u64) -> u64 {
+    match resp.retry_after_secs() {
+        .Some(ra) => if ra > MAX_RETRY_AFTER_SECS { MAX_RETRY_AFTER_SECS } else { ra }
+        .None => backoff_secs
+    }
+}
+
+/// True when an HTTP status warrants a retry (429 or 5xx).
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 429u16 || (status >= 500u16 && status < 600u16)
+}
+
+/// Downloads cover artwork bytes + MIME type. Returns `.None` on failure or non-image response.
+pub fn fetch_artwork(url: str, timeout_ms: u64 = TIMEOUT_MS) -> Option<(Vec<u8>, str)> needs { http.Client } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms
+            headers_ms: timeout_ms
+            idle_ms: timeout_ms
+            total_ms: timeout_ms
+        })
+    let req = req.with_header("User-Agent", USER_AGENT) catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return .None
+    }
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .None
+    }
+    let raw_ct = resp.header("Content-Type") ?? "image/jpeg"
+    let ctype = match (try raw_ct.find(";")) {
+        .Ok(pos) => raw_ct[0..pos].trim()
+        .Err(_) => raw_ct.trim()
+    }
+    if !ascii_lower_str(ctype).contains("image") {
+        return .None
+    }
+    .Some((resp.body, ctype))
+}
+
+/// Builds a GET request with Beatport bearer auth and timeout.
+pub fn beatport_get_request(url: str, token: str, timeout_ms: u64 = TIMEOUT_MS) -> http.ClientRequest fails { ApiError } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms
+            headers_ms: timeout_ms
+            idle_ms: timeout_ms
+            total_ms: timeout_ms
+        })
+    let req = req.with_header("Accept", "application/json") catch {
+        e => fail ApiError { message: "Invalid Accept header: $e" }
+    }
+    let req = req.with_header("User-Agent", USER_AGENT) catch {
+        e => fail ApiError { message: "Invalid User-Agent header: $e" }
+    }
+    let req = req.with_bearer(token) catch {
+        e => fail ApiError { message: "Invalid bearer token header: $e" }
+    }
+    req
+}
+
+/// Performs a polite, retrying Beatport GET request returning the UTF-8 JSON body.
+pub fn beatport_get_text(
+    url: str,
+    token: str,
+    min_gap_secs: f64 = MIN_GAP_SECONDS,
+    max_retries: u64 = MAX_RETRIES,
+) -> str needs { http.Client, std.sys.Clock } fails { ApiError } {
+    let backoff: u64 = 2
+    for attempt in 0..=max_retries {
+        if attempt > 0 && min_gap_secs > 0.0 {
+            let ms = (min_gap_secs * 1000.0).to_i64()
+            if ms > 0 { std.time.sleep(std.time.millis(ms)) }
+        }
+        let req = beatport_get_request(url, token)?
+        let resp = http.Client.execute(req) catch {
+            err => {
+                if attempt >= max_retries {
+                    fail ApiError { message: "Beatport request failed: ${err.describe()}" }
+                }
+                std.time.sleep(std.time.seconds(backoff.to_i64()))
+                let next = backoff * 2
+                backoff = if next > 60 { 60 } else { next }
+                continue
+            }
+        }
+        if is_retryable_status(resp.status) {
+            if attempt >= max_retries {
+                fail ApiError { status: resp.status, message: "Beatport HTTP ${resp.status} for $url" }
+            }
+            let wait = retry_wait_secs(resp, backoff)
+            std.time.sleep(std.time.seconds(wait.to_i64()))
+            let next = backoff * 2
+            backoff = if next > 60 { 60 } else { next }
+            continue
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail ApiError { status: resp.status, message: "Beatport HTTP ${resp.status} for $url" }
+        }
+        return std.text.from_utf8(resp.body) catch {
+            std.Malformed { .. } => fail ApiError { status: resp.status, message: "Invalid UTF-8 response from $url" }
+        }
+    }
+    fail ApiError { message: "Beatport request exhausted retries for $url" }
+}

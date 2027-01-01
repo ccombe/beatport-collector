@@ -1,0 +1,385 @@
+/// Safe additive-only tag enrichment with verify-then-replace writes.
+///
+/// Safety model:
+///   - Additive only: existing legitimate frames and artwork are preserved
+///     unless `overwrite` / `art_overwrite` is set; promo-junk counts as missing.
+///   - Verify-replace: work on a temp copy in the same directory, verify planned
+///     values read back, no pre-existing frame/picture lost, audio length within
+///     0.5s, and only then atomically `rename` over the original (no `.bak`).
+namespace beatport_collector
+
+/// Planned tag changes for one audio file.
+pub struct TagPlan {
+    pub path: str
+    pub updates: Map<str, str> = Map.new()
+    pub artwork_url: str = ""
+    pub has_artwork_already: bool = false
+    pub will_embed_artwork: bool = false
+    pub reason: str = ""
+    pub overwrite: bool = false
+    pub art_overwrite: bool = false
+}
+
+/// Typed outcome of `apply_plan`.
+pub struct TagReport {
+    pub path: str
+    pub dry_run: bool = false
+    pub updates: Map<str, str> = Map.new()
+    pub artwork: str = ""
+    pub updated: Vec<str> = []
+    pub artwork_embedded: bool = false
+    pub verified: bool = false
+    pub error: str = ""
+    pub note: str = ""
+    pub temp_kept: str = ""
+}
+
+/// Serializes a `TagReport` to a JSON object string for progress logs.
+pub fn TagReport.to_json_str(r: TagReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    out.push_str("\"path\":")
+    std.json.push_str_with(mut out, r.path, std.json.PutStrOptions {})
+    out.push_str(",\"dry_run\":")
+    out.push_str(if r.dry_run { "true" } else { "false" })
+    out.push_str(",\"updates\":{")
+    let first = true
+    for k in r.updates.keys_view() {
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str_with(mut out, k, std.json.PutStrOptions {})
+        out.push_byte(':')
+        std.json.push_str_with(mut out, r.updates.lookup(k) ?? "", std.json.PutStrOptions {})
+    }
+    out.push_str("},\"artwork\":")
+    std.json.push_str_with(mut out, r.artwork, std.json.PutStrOptions {})
+    out.push_str(",\"updated\":[")
+    for i in 0..r.updated.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str_with(mut out, r.updated[i], std.json.PutStrOptions {})
+    }
+    out.push_str("],\"artwork_embedded\":")
+    out.push_str(if r.artwork_embedded { "true" } else { "false" })
+    out.push_str(",\"verified\":")
+    out.push_str(if r.verified { "true" } else { "false" })
+    out.push_str(",\"error\":")
+    std.json.push_str_with(mut out, r.error, std.json.PutStrOptions {})
+    out.push_str(",\"note\":")
+    std.json.push_str_with(mut out, r.note, std.json.PutStrOptions {})
+    out.push_str(",\"temp_kept\":")
+    std.json.push_str_with(mut out, r.temp_kept, std.json.PutStrOptions {})
+    out.push_byte('}')
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Reads the logical tag values we care about (`""` when missing).
+pub fn current_tags(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let .Some(kind) = backend_for(path) else { return Map.new() }
+    backend_read_tags(kind, path)
+}
+
+/// True when any of `genre`/`date`/`album` is missing, or any key tag holds promo junk.
+pub fn is_missing_key_tags(path: str) -> (bool, Vec<str>) needs { std.sys.Fs } {
+    let cur = current_tags(path)
+    if cur.len() == 0 {
+        return (true, ["unreadable"])
+    }
+    let missing: Vec<str> = []
+    let key_frames: [str; 3] = ["genre", "date", "album"]
+    for k in key_frames {
+        if (cur.lookup(k) ?? "").is_empty() {
+            missing.push(k.clone())
+        }
+    }
+    let junk_frames: [str; 4] = ["title", "album", "genre", "artist"]
+    let junk: Vec<str> = []
+    for k in junk_frames {
+        let v = cur.lookup(k) ?? ""
+        if !v.is_empty() {
+            let (is_junk, _) = is_junk_value(v)
+            if is_junk { junk.push("$k:junk") }
+        }
+    }
+    if !junk.is_empty() {
+        for j in junk { missing.push(j.clone()) }
+        return (true, missing)
+    }
+    (!missing.is_empty(), missing)
+}
+
+priv fn is_text_frame(key: str) -> bool {
+    for f in TEXT_FRAMES {
+        if f == key { return true }
+    }
+    false
+}
+
+/// Computes which frames would change. Writes nothing.
+pub fn plan_updates(
+    path: str,
+    beatport: Map<str, str>,
+    artwork_url: str = "",
+    overwrite: bool = false,
+    art_overwrite: bool = false,
+    fields: Option<Set<str>> = .None,
+) -> TagPlan needs { std.sys.Fs } {
+    let cur = current_tags(path)
+    let has_art = match backend_for(path) {
+        .Some(kind) => backend_has_artwork(kind, path)
+        .None => false
+    }
+    let updates: Map<str, str> = Map.new()
+    let junk_notes: Vec<str> = []
+    for k in beatport.keys_view() {
+        if fields is .Some(allow) && !allow.contains(k) { continue }
+        if !is_text_frame(k) { continue }
+        let new_val = beatport.lookup(k) ?? ""
+        if new_val.is_empty() { continue }
+        let existing = cur.lookup(k) ?? ""
+        let (junk, reason) = is_junk_value(existing)
+        if (existing.is_empty() || junk || overwrite) && existing != new_val {
+            updates.insert(k.clone(), new_val)
+            if junk { junk_notes.push("$k:$reason") }
+        }
+    }
+    let will_art = !artwork_url.is_empty() && (art_overwrite || !has_art)
+    let reason = if junk_notes.is_empty() {
+        ""
+    } else {
+        "junk:{${std.text.join(junk_notes, ", ")}}"
+    }
+    TagPlan {
+        path: path.clone()
+        updates
+        artwork_url: artwork_url.clone()
+        has_artwork_already: has_art
+        will_embed_artwork: will_art
+        reason
+        overwrite
+        art_overwrite
+    }
+}
+
+priv fn clone_str_map(m: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for k in m.keys_view() {
+        out.insert(k.clone(), m.lookup(k) ?? "")
+    }
+    out
+}
+
+priv fn sorted_keys(m: Map<str, str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    keys
+}
+
+priv fn remove_temp_with_retry(path: str) -> str needs { std.sys.Fs } {
+    let reason = ""
+    for attempt in 0..4u64 {
+        try {
+            std.sys.Fs.remove(path)?
+            return ""
+        } catch {
+            std.sys.IoError { path: _, kind } => {
+                if kind is .NotFound { return "" }
+                reason = kind.message()
+                let _ = attempt
+            }
+        }
+    }
+    reason
+}
+
+priv fn make_temp_path(orig_path: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let dir = path_dirname(orig_path)
+    let ext = path_ext_lower(orig_path)
+    let stamp = std.sys.Clock.now()
+    let nonce = random_u64()
+    let name = ".enrich-$stamp-$nonce$ext"
+    if dir.is_empty() { name } else { path_join(dir, name) }
+}
+
+priv fn abort_write(path: str, reason: str, tmp_path: str, leftover: str) -> TagReport {
+    let err = if leftover.is_empty() {
+        reason.clone()
+    } else {
+        "$reason | TEMP NOT DELETED, remove $tmp_path ($leftover)"
+    }
+    TagReport { path: path.clone(), error: err }
+}
+
+priv fn verify_temp(
+    kind: BackendKind,
+    plan: TagPlan,
+    tmp_path: str,
+    pre_ids: Set<str>,
+    pre_pics: u64,
+    orig_len: Option<f64>,
+) -> (bool, Vec<str>, bool) needs { std.sys.Fs } {
+    let verify = current_tags(tmp_path)
+    let (post_ids, post_pics) = backend_post_ids(kind, tmp_path)
+    let own = backend_artifact_id(kind)
+    let prefix_opt = backend_replaceable_art_prefix(kind)
+    let lost: Vec<str> = []
+    for fid in pre_ids.items_view() {
+        if post_ids.contains(fid) || fid == own { continue }
+        if plan.will_embed_artwork {
+            if prefix_opt is .Some(prefix) && fid.starts_with(prefix) { continue }
+        }
+        lost.push(fid.clone())
+    }
+    if pre_pics > 0 && post_pics < pre_pics && !plan.will_embed_artwork {
+        lost.push("<pictures>")
+    }
+    lost.sort()
+    let new_len = audio_duration_secs(tmp_path)
+    let audio_ok = match (orig_len, new_len) {
+        (.Some(a), .Some(b)) => {
+            let diff = if a >= b { a - b } else { b - a }
+            diff < 0.5
+        }
+        _ => true
+    }
+    let landed = for k in plan.updates.keys_view() {
+        if (verify.lookup(k) ?? "") != (plan.updates.lookup(k) ?? "") {
+            break false
+        }
+    } else {
+        true
+    }
+    (landed && lost.is_empty() && audio_ok, lost, audio_ok)
+}
+
+/// Applies a `TagPlan`. `dry_run = true` writes nothing.
+/// Real writes go through temp copy -> write -> restore v2.4 if needed ->
+/// artwork -> verify -> atomic rename.
+pub fn apply_plan(
+    plan: TagPlan,
+    dry_run: bool,
+    artwork_bytes: Option<(Vec<u8>, str)> = .None,
+) -> TagReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if dry_run {
+        return TagReport {
+            path: plan.path.clone()
+            dry_run: true
+            updates: clone_str_map(plan.updates)
+            artwork: if plan.will_embed_artwork { plan.artwork_url.clone() } else { "" }
+        }
+    }
+    if plan.updates.len() == 0 && !plan.will_embed_artwork {
+        return TagReport { path: plan.path.clone(), note: "nothing to do" }
+    }
+    let .Some(kind) = backend_for(plan.path) else {
+        return TagReport { path: plan.path.clone(), error: "not a supported audio file" }
+    }
+    if !(std.sys.Fs.exists(plan.path) ?? false) {
+        return TagReport { path: plan.path.clone(), error: "not a supported audio file" }
+    }
+    let orig_len = audio_duration_secs(plan.path)
+    let tmp_path = make_temp_path(plan.path)
+    // 1. Copy original to temp in the same directory.
+    let orig_bytes = std.sys.Fs.read(plan.path) catch {
+        std.sys.IoError { path: _, kind: ek } => {
+            return TagReport { path: plan.path.clone(), error: "temp copy failed, aborting: ${ek.message()}" }
+        }
+    }
+    try {
+        std.sys.Fs.write(tmp_path, orig_bytes)?
+    } catch {
+        std.sys.IoError { path: _, kind: ek } => {
+            let leftover = remove_temp_with_retry(tmp_path)
+            return abort_write(plan.path, "temp copy failed, aborting: ${ek.message()}", tmp_path, leftover)
+        }
+    }
+    // 2. Snapshot pre-write IDs, write text frames, restore v2.4 if any dropped, embed art.
+    let (pre_ids, pre_pics) = backend_post_ids(kind, tmp_path)
+    try {
+        backend_write_updates(kind, tmp_path, plan.updates, plan.overwrite)?
+    } catch {
+        AudioTagError { message } => {
+            let leftover = remove_temp_with_retry(tmp_path)
+            return abort_write(plan.path, "tag write failed: $message", tmp_path, leftover)
+        }
+        std.sys.IoError { path: _, kind: ek } => {
+            let leftover = remove_temp_with_retry(tmp_path)
+            return abort_write(plan.path, "tag write failed: ${ek.message()}", tmp_path, leftover)
+        }
+    }
+    if backend_repairs_dropped_frames(kind) {
+        let (post_ids, _) = backend_post_ids(kind, tmp_path)
+        let dropped = for fid in pre_ids.items_view() {
+            if !post_ids.contains(fid) {
+                break true
+            }
+        } else {
+            false
+        }
+        if dropped {
+            try {
+                backend_restore_frames(kind, tmp_path)?
+            } catch {
+                AudioTagError { message } => {
+                    return TagReport {
+                        path: plan.path.clone()
+                        error: "could not restore dropped ID3 frames: $message"
+                    }
+                }
+                std.sys.IoError { path: _, kind: ek } => {
+                    return TagReport {
+                        path: plan.path.clone()
+                        error: "could not restore dropped ID3 frames: ${ek.message()}"
+                    }
+                }
+            }
+        }
+    }
+    let art_ok = false
+    if plan.will_embed_artwork {
+        if artwork_bytes is .Some((data, mime)) {
+            art_ok = backend_write_artwork(kind, tmp_path, data.view_of(), mime, plan.art_overwrite)
+        }
+    }
+    // 3. Verify the temp copy before replacing the original.
+    let (ok, lost, audio_ok) = verify_temp(kind, plan, tmp_path, pre_ids, pre_pics, orig_len)
+    if !ok {
+        let _ = remove_temp_with_retry(tmp_path)
+        return TagReport {
+            path: plan.path.clone()
+            updated: sorted_keys(plan.updates)
+            artwork_embedded: art_ok
+            verified: false
+            error: "verify failed, original untouched (lost=[${std.text.join(lost, ", ")}] audio_ok=$audio_ok)"
+        }
+    }
+    // 4. Verified — atomically replace original (same directory/filesystem).
+    let replace_err = ""
+    for _ in 0..6u64 {
+        try {
+            std.sys.Fs.rename(tmp_path, plan.path)?
+            replace_err = ""
+            break
+        } catch {
+            std.sys.IoError { path: _, kind: ek } => {
+                replace_err = ek.message()
+            }
+        }
+    }
+    if !replace_err.is_empty() {
+        return TagReport {
+            path: plan.path.clone()
+            updated: sorted_keys(plan.updates)
+            artwork_embedded: art_ok
+            verified: true
+            error: "verified but replace failed: $replace_err"
+            temp_kept: tmp_path
+        }
+    }
+    TagReport {
+        path: plan.path.clone()
+        updated: sorted_keys(plan.updates)
+        artwork_embedded: art_ok
+        verified: true
+    }
+}

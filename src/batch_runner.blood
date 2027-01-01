@@ -1,0 +1,313 @@
+/// Resumable batch orchestration: JSONL resume logs, atomic track cache,
+/// chunked execution, and consecutive-failure circuit breaker.
+namespace beatport_collector
+
+pub const DEFAULT_CHUNK: u64 = 50
+pub const DEFAULT_FAILURE_LIMIT: u64 = 15
+pub const CACHE_FLUSH_EVERY: u64 = 10
+
+/// One entry in a batch manifest (`batch`) or matched dry-run log (`apply`).
+pub struct ManifestEntry {
+    pub path: str
+    pub beatport_id: i64 = 0
+    pub snapshot_json: str = ""
+}
+
+/// Reads a JSON array manifest (`[{"path": ...}, ...]`).
+pub fn load_manifest(input_json: str) -> Vec<ManifestEntry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read_text(input_json)?
+    let bv = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bv.view_of())
+    let out: Vec<ManifestEntry> = []
+    if !((c.kind() ?? .Null) is .Array) { return out }
+    let iter = c
+    while (iter.next_elem() ?? .None) is .Some(elem) {
+        if !((elem.kind() ?? .Null) is .Object) { continue }
+        let p = json_str(elem, "path")
+        if !p.is_empty() {
+            out.push(ManifestEntry { path: p })
+        }
+    }
+    out
+}
+
+/// Reads dry-run matched rows from a JSONL log (`status == "matched"` with `beatport_id` or `snapshot`).
+pub fn load_matched(match_jsonl: str) -> Vec<ManifestEntry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read_text(match_jsonl)?
+    let out: Vec<ManifestEntry> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let bv = std.bytes.of_str(t)
+        let c = std.json.Cursor.new(bv.view_of())
+        if !((c.kind() ?? .Null) is .Object) { continue }
+        if json_str(c, "status") != "matched" { continue }
+        let path = json_str(c, "path")
+        let bpid = json_i64(c, "beatport_id", 0)
+        let snap_json = match json_obj(c, "snapshot") {
+            .Some(sc) => {
+                let track = CatalogTrack.from_cache_cursor(sc)
+                track.to_cache_json()
+            }
+            .None => ""
+        }
+        if !path.is_empty() && (bpid > 0 || !snap_json.is_empty()) {
+            out.push(ManifestEntry { path, beatport_id: bpid, snapshot_json: snap_json })
+        }
+    }
+    out
+}
+
+/// Paths already recorded in a JSONL progress log (resume support).
+pub fn load_done(progress_path: str) -> Set<str> needs { std.sys.Fs } {
+    let done: Set<str> = Set.new()
+    let raw = std.sys.Fs.read_text(progress_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return done
+    }
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let bv = std.bytes.of_str(t)
+        let c = std.json.Cursor.new(bv.view_of())
+        let p = json_str(c, "path")
+        if !p.is_empty() {
+            let _ = done.insert(move p)
+        }
+    }
+    done
+}
+
+/// Appends one JSONL result line immediately (crash-durable per record).
+pub fn append_result(progress_path: str, json_line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let line = "$json_line\n"
+    let existing = std.sys.Fs.read_text(progress_path) ?? ""
+    let next = existing.clone()
+    next.push(line)
+    try {
+        std.sys.write_text(progress_path, next)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("beatport-collector: could not append progress $path: ${kind.message()}")
+        }
+    }
+}
+
+/// Formats one batch progress JSONL record from an `EnrichResult`.
+pub fn format_progress_record(r: EnrichResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"path\":")
+    std.json.push_str_with(mut out, r.path, std.json.PutStrOptions {})
+    out.push_str(",\"status\":")
+    std.json.push_str_with(mut out, EnrichStatus.as_wire(r.status), std.json.PutStrOptions {})
+    out.push_str(",\"beatport_id\":${r.beatport_id},\"applied\":")
+    match r.applied {
+        .Some(a) => out.push_str(a.to_json_str())
+        .None => out.push_str("null")
+    }
+    out.push_str(",\"source\":")
+    std.json.push_str_with(mut out, r.source, std.json.PutStrOptions {})
+    out.push_str(",\"snapshot\":")
+    if r.snapshot_json.is_empty() {
+        out.push_str("null")
+    } else {
+        out.push_str(r.snapshot_json)
+    }
+    out.push_byte('}')
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Loads a JSON object track cache (`{track_id: <CatalogTrack snapshot>}`).
+pub fn load_track_cache(cache_path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let cache: Map<str, str> = Map.new()
+    let raw = std.sys.Fs.read_text(cache_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return cache
+    }
+    let bv = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bv.view_of())
+    if !((c.kind() ?? .Null) is .Object) { return cache }
+    let iter = c
+    while (iter.next_field() ?? .None) is .Some(fld) {
+        if (fld.value.kind() ?? .Null) is .Object {
+            let tr = CatalogTrack.from_cache_cursor(fld.value)
+            let key_s = std.text.from_utf8_slice(fld.key_raw) catch {
+                std.Malformed { .. } => continue
+            }
+            cache.insert(key_s, tr.to_cache_json())
+        }
+    }
+    cache
+}
+
+/// Atomically writes the track cache JSON object to `cache_path`.
+pub fn flush_track_cache(cache_path: str, cache: Map<str, str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    for k in cache.keys_view() {
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str_with(mut out, k, std.json.PutStrOptions {})
+        out.push_byte(':')
+        out.push_str(cache.lookup(k) ?? "{}")
+    }
+    out.push_byte('}')
+    let payload = out.to_str() catch { std.Malformed { .. } => "{}" }
+    let dir = path_dirname(cache_path)
+    let tmp_name = ".trackcache-${std.sys.Clock.now()}-${random_u64()}.tmp"
+    let tmp_path = if dir.is_empty() { tmp_name } else { path_join(dir, tmp_name) }
+    try {
+        std.sys.write_text(tmp_path, payload)?
+        std.sys.Fs.rename(tmp_path, cache_path)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("beatport-collector: could not persist cache $path: ${kind.message()}")
+            std.sys.Fs.remove(tmp_path) catch {
+                std.sys.IoError { path: rm_path, kind: rm_kind } => {
+                    std.sys.Stdio.eprintln("beatport-collector: could not remove temp cache $rm_path: ${rm_kind.message()}")
+                }
+            }
+        }
+    }
+}
+
+/// Filters manifest entries not yet logged (and requiring ID/snapshot in reuse mode).
+pub fn select_todo(entries: [ManifestEntry], done: Set<str>, need_match: bool) -> Vec<ManifestEntry> {
+    let out: Vec<ManifestEntry> = []
+    for e in entries {
+        if done.contains(e.path) { continue }
+        if need_match && e.beatport_id == 0 && e.snapshot_json.is_empty() { continue }
+        out.push(ManifestEntry {
+            path: e.path.clone()
+            beatport_id: e.beatport_id
+            snapshot_json: e.snapshot_json.clone()
+        })
+    }
+    out
+}
+
+priv fn inc_count(mut counts: Map<str, u64>, key: str) {
+    let prev = counts.lookup(key) ?? 0
+    counts.insert(key.clone(), prev + 1)
+}
+
+/// Runs a batch manifest end-to-end with resume logs, write-through cache, and failure breaker.
+/// Returns `(counts, updated_count, tripped_early)`.
+pub fn run_batch(
+    manifest: [ManifestEntry],
+    token: str,
+    apply_tags: bool,
+    progress_path: str,
+    cache_path: str = DEFAULT_TRACK_CACHE,
+    delay_secs: f64 = SEARCH_DELAY_SECONDS,
+    art_overwrite: bool = false,
+    apply_now: bool = false,
+    chunk_size: u64 = DEFAULT_CHUNK,
+    max_consecutive_failures: u64 = DEFAULT_FAILURE_LIMIT,
+    force: bool = false,
+    move fields: Option<Set<str>> = .None,
+    discogs_token: str = "",
+    quiet: bool = false,
+) -> (Map<str, u64>, u64, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    let reuse_ids = apply_tags && !apply_now
+    let done = load_done(progress_path)
+    let todo = select_todo(manifest, done, reuse_ids)
+    let total = todo.len()
+    let failure_limit = if max_consecutive_failures < 1 { 1 } else { max_consecutive_failures }
+    let chunk_sz = if chunk_size < 1 { 1 } else { chunk_size }
+    let counts: Map<str, u64> = Map.new()
+    let cache = if apply_tags { load_track_cache(cache_path) } else { Map.new() }
+    let dirty: u64 = 0
+    let streak: u64 = 0
+    let tripped = false
+    let updated: u64 = 0
+    let last_spin = ""
+    let mode = WriteMode { dry_run: !(apply_tags || apply_now), overwrite: false, art_overwrite, fields }
+
+    for idx in 0..total {
+        if tripped { break }
+        let entry = todo[idx]
+        let res: EnrichResult = if apply_now || (!reuse_ids && !entry.snapshot_json.is_empty()) {
+            match enrich_one(token, entry.path, mode, delay_secs, force, discogs_token) {
+                .Some(r) => r
+                .None => EnrichResult { path: entry.path.clone(), status: .Skipped }
+            }
+        } else if reuse_ids {
+            let snap_str = if !entry.snapshot_json.is_empty() {
+                entry.snapshot_json.clone()
+            } else {
+                let tid_key = "${entry.beatport_id}"
+                match cache.lookup(tid_key) {
+                    .Some(hit) => hit
+                    .None => {
+                        match (try fetch_track_detail(token, entry.beatport_id)).ok() {
+                            .Some(tr) => {
+                                let sj = tr.to_cache_json()
+                                cache.insert(tid_key, sj.clone())
+                                dirty += 1
+                                if dirty >= CACHE_FLUSH_EVERY {
+                                    dirty = 0
+                                    flush_track_cache(cache_path, cache)
+                                }
+                                sj
+                            }
+                            .None => ""
+                        }
+                    }
+                }
+            }
+            if snap_str.is_empty() {
+                EnrichResult { path: entry.path.clone(), status: .Error }
+            } else {
+                let sbv = std.bytes.of_str(snap_str)
+                let best = CatalogTrack.from_cache_cursor(std.json.Cursor.new(sbv.view_of()))
+                let cur = current_tags(entry.path)
+                apply_match(entry.path, cur.lookup("artist") ?? "", cur.lookup("title") ?? "", best, mode)
+            }
+        } else {
+            match enrich_one(token, entry.path, mode, delay_secs, force, discogs_token) {
+                .Some(r) => r
+                .None => EnrichResult { path: entry.path.clone(), status: .Skipped }
+            }
+        }
+
+        let changed = match res.applied {
+            .Some(a) => !a.updated.is_empty() || a.artwork_embedded
+            .None => false
+        }
+        let key = if res.status is .Matched && changed {
+            updated += 1
+            "updated"
+        } else {
+            EnrichStatus.as_wire(res.status)
+        }
+        inc_count(mut counts, key)
+        if res.status is .Error || res.status is .VerifyFailed || res.status is .Stuck {
+            streak += 1
+            if streak >= failure_limit { tripped = true }
+        } else {
+            streak = 0
+        }
+        if res.status is .Matched && !res.artist.is_empty() {
+            last_spin = "${res.artist} - ${res.title}"
+        }
+        append_result(progress_path, format_progress_record(res))
+        let n_done = idx + 1
+        if !quiet && (n_done % 10 == 0 || n_done == total) {
+            let pct = (n_done * 100) / (if total == 0 { 1 } else { total })
+            std.sys.Stdio.eprintln("  [$n_done/$total] ($pct%) updated=$updated err=${counts.lookup("error") ?? 0}")
+            if !last_spin.is_empty() {
+                std.sys.Stdio.eprintln("    now spinning: $last_spin")
+            }
+        }
+        if apply_tags && n_done % chunk_sz == 0 {
+            flush_track_cache(cache_path, cache)
+        }
+    }
+    if apply_tags {
+        flush_track_cache(cache_path, cache)
+    }
+    if tripped {
+        counts.insert("stopped-early", 1)
+    }
+    (counts, updated, tripped)
+}

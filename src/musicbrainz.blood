@@ -1,0 +1,159 @@
+/// MusicBrainz fallback for tracks Beatport does not carry (no API key needed).
+///
+/// Supplies release title, date, and label only — never genre/BPM/key because
+/// MusicBrainz genre data is too sparsely populated to trust.
+namespace beatport_collector
+
+pub const MB_MIN_GAP_SECS: f64 = 1.0
+
+/// A validated MusicBrainz recording match (subset of tag fields).
+@derive(Show)
+pub struct MBMatch {
+    pub recording_id: str = ""
+    pub title: str = ""
+    pub artist: str = ""
+    pub release: str = ""
+    pub date: str = ""
+    pub label: str = ""
+    pub score: i64 = 0
+}
+
+pub fn MBMatch.to_track(m: MBMatch, artist: str, title: str) -> CatalogTrack {
+    CatalogTrack {
+        id: 0
+        name: if m.title.is_empty() { title.clone() } else { m.title.clone() }
+        artists: if m.artist.is_empty() { artist.clone() } else { m.artist.clone() }
+        release_name: m.release.clone()
+        publish_date: m.date.clone()
+        label: m.label.clone()
+    }
+}
+
+priv fn mb_credit_of(rec: std.json.Cursor) -> str {
+    let names: Vec<str> = []
+    if json_arr(rec, "artist-credit") is .Some(arr) {
+        let iter = arr
+        while (iter.next_elem() ?? .None) is .Some(ac) {
+            let n = json_str(ac, "name")
+            if !n.is_empty() { names.push(move n) }
+        }
+    }
+    ascii_lower_str(std.text.join(names, " "))
+}
+
+priv fn mb_duration_fits(rec: std.json.Cursor, duration_ms: Option<u64>, tolerance_ms: u64) -> bool {
+    let .Some(dur) = duration_ms else { return true }
+    if dur == 0 { return true }
+    let rec_len = json_u64(rec, "length", 0)
+    if rec_len == 0 { return true }
+    let diff = if rec_len >= dur { rec_len - dur } else { dur - rec_len }
+    diff <= tolerance_ms
+}
+
+priv fn mb_artist_fits(artist: str, credit: str) -> bool {
+    if artist.is_empty() || credit.is_empty() { return false }
+    let lo = ascii_lower_str(artist)
+    if credit.contains(lo) || lo.contains(credit) { return true }
+    let parts = lo.split(",")
+    if !parts.is_empty() {
+        let first = parts[0].trim()
+        if !first.is_empty() && credit.contains(first) { return true }
+    }
+    false
+}
+
+/// Evaluates one MusicBrainz recording JSON object against score/duration/artist gates.
+pub fn evaluate_mb_recording(
+    rec: std.json.Cursor,
+    artist: str,
+    duration_ms: Option<u64>,
+    tolerance_ms: u64 = 10000,
+) -> Option<MBMatch> {
+    let score = json_i64(rec, "score", 0)
+    if score < 80 { return .None }
+    let credit = mb_credit_of(rec)
+    if !mb_duration_fits(rec, duration_ms, tolerance_ms) { return .None }
+    if !mb_artist_fits(artist, credit) { return .None }
+    let release = ""
+    let date = ""
+    let label = ""
+    if json_arr(rec, "releases") is .Some(rels) {
+        let iter = rels
+        if (iter.next_elem() ?? .None) is .Some(rel) {
+            release = json_str(rel, "title")
+            let raw_date = json_str(rel, "date")
+            let dlen = if raw_date.len() > 10 { 10 } else { raw_date.len() }
+            date = raw_date[0..dlen].clone()
+            if json_arr(rel, "label-info") is .Some(lis) {
+                let li_iter = lis
+                while (li_iter.next_elem() ?? .None) is .Some(li) {
+                    if json_obj(li, "label") is .Some(lb) {
+                        let ln = json_str(lb, "name")
+                        if !ln.is_empty() {
+                            label = ln
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some(MBMatch {
+        recording_id: json_str(rec, "id")
+        title: json_str(rec, "title")
+        artist: credit
+        release
+        date
+        label
+        score
+    })
+}
+
+priv fn mb_polite_get(url: str, max_retries: u64 = 3) -> Option<str> needs { http.Client, std.sys.Clock } {
+    for attempt in 0..=max_retries {
+        let req = http.ClientRequest.get(url)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: TIMEOUT_MS
+                headers_ms: TIMEOUT_MS
+                idle_ms: TIMEOUT_MS
+                total_ms: TIMEOUT_MS
+            })
+        let req = req.with_header("User-Agent", FALLBACK_USER_AGENT) catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return .None }
+        let req = req.with_header("Accept", "application/json") catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return .None }
+        let resp = http.Client.execute(req) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
+        if resp.status == 503u16 && attempt < max_retries {
+            std.time.sleep(std.time.seconds(2))
+            continue
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            return .None
+        }
+        return (try std.text.from_utf8(resp.body)).ok()
+    }
+    .None
+}
+
+/// Best MusicBrainz recording for `artist`/`title`, or `.None` when nothing fits.
+pub fn mb_search_recording(
+    artist: str,
+    title: str,
+    limit: u64 = 5,
+    duration_ms: Option<u64> = .None,
+    tolerance_ms: u64 = 10000,
+) -> Option<MBMatch> needs { http.Client, std.sys.Clock } {
+    if artist.is_empty() || title.is_empty() { return .None }
+    let query = "recording:\"$title\" AND artist:\"$artist\""
+    let url = "$MUSICBRAINZ_SEARCH_URL?query=${percent_encode(query, false, true)}&fmt=json&limit=$limit"
+    let .Some(raw) = mb_polite_get(url) else { return .None }
+    let bv = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bv.view_of())
+    if json_arr(c, "recordings") is .Some(arr) {
+        let iter = arr
+        while (iter.next_elem() ?? .None) is .Some(rec) {
+            if evaluate_mb_recording(rec, artist, duration_ms, tolerance_ms) is .Some(m) {
+                return .Some(m)
+            }
+        }
+    }
+    .None
+}
