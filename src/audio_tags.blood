@@ -1,4 +1,4 @@
-/// Pure-Blood audio container metadata engine (replaces `mutagen`).
+/// Pure-Blood audio container metadata engine.
 ///
 /// Supports reading and writing tags, embedded cover art, frame-id sets (for
 /// verify-replace loss checks), and audio duration across:
@@ -166,7 +166,7 @@ priv fn decode_id3_string(enc: u8, raw: [u8]) -> str {
     let s = std.text.from_utf8_slice(raw[0..end]) catch {
         std.Malformed { .. } => decode_latin1(raw[0..end])
     }
-    // If multi-value null-separated, return the first value (matching mutagen str(vals[0])).
+    // If multi-value null-separated, return the first value.
     if (try s.find("\0")) is .Ok(z) {
         return s[0..z].clone()
     }
@@ -349,8 +349,7 @@ pub fn parse_id3_bytes(data: [u8]) -> (Id3Tag, u64) {
 pub fn encode_id3_bytes(tag: Id3Tag, target_version: u8) -> Vec<u8> {
     let body = std.bytes.Bytes.new()
     for f in tag.frames {
-        // Simulate mutagen's v2.3 downgrade semantics for non-TDRC v2.4-only frames
-        // only when caller explicitly requests v2.3 without preserving.
+        // When downgrading to v2.3, drop non-TDRC v2.4-only frames so restore_frames can trigger.
         if target_version == 3u8 && f.is_v24_origin && f.fid != "TDRC" {
             continue
         }
@@ -1423,7 +1422,7 @@ pub fn mp4_atom_fourcc(logical_key: str) -> [u8; 4] {
     }
 }
 
-/// Logical key string matching mutagen's MP4 atom naming (`©nam`, `©ART`, etc.).
+/// Logical MP4 atom key (`©nam`, `©ART`, `----:com.apple.iTunes:*`, etc.).
 pub fn mp4_atom_name(logical_key: str) -> str {
     match logical_key {
         "title" => "\u{00A9}nam"
