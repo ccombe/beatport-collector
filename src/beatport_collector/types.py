@@ -158,6 +158,11 @@ class Track:
             mix_name=data.get("mix_name", "") or "",
         )
 
+    @classmethod
+    def from_cart_api(cls, data: dict[str, Any]) -> Track:
+        """Cart items wrap the track: ``{item_id, item: {<Track>}, ...}``."""
+        return cls.from_downloads_api(data.get("item") or data)
+
 
 @dataclass
 class Cart:

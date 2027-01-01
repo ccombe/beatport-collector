@@ -15,6 +15,7 @@ DEFAULT_OUTPUT_DIR: Final[Path] = PROJECT_DIR
 API_BASE: Final[str] = "https://api.beatport.com/v4"
 API_BASE_DOCS: Final[str] = "https://api.beatport.com"
 DOWNLOADS_ENDPOINT: Final[str] = f"{API_BASE}/my/downloads/"
+CARTS_ENDPOINT: Final[str] = f"{API_BASE}/my/carts/"
 REDIRECT_URI: Final[str] = f"{API_BASE}/auth/o/post-message/"
 
 # API Settings

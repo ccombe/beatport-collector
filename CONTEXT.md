@@ -4,6 +4,10 @@ Terms the code uses. Prefer these names when discussing or extending the repo.
 
 - **Purchase row**: one line of the Beatport purchase CSV (Track ID, Title,
   Artists, Release Title, ISRC, …). Source of truth for what was bought.
+- **Cart**: a Beatport basket (`/v4/my/carts/`). The **main cart** is the
+  unrenamable one named `cart`; the **default cart** is wherever Buy sends
+  tracks (the main cart until another is set default). A cart holds direct
+  track items and release items; downloading expands releases to tracks.
 - **Catalog track**: one local music file's indexed tags (artist, album,
   title, ISRC, …), held either in memory or in the SQLite **music catalog**.
 - **Match**: linking a purchase row to a catalog track (ISRC first, then

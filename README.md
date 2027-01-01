@@ -55,6 +55,7 @@ it.
 | Variable | Required | What it buys you |
 |---|---|---|
 | `BP_USERNAME` / `BP_PASSWORD` | **yes** | Beatport catalog search, purchase export, enrichment |
+| `BP_TOKEN` | no | Store access token from a logged-in browser session; only the `cart` command needs it (see below) |
 | `DISCOGS_TOKEN` | no | Second fallback for tracks Beatport does not carry |
 
 **Beatport** — your normal [beatport.com](https://beatport.com) login. Used for
@@ -127,6 +128,38 @@ uv run beatport-collector resume path/to/partial.csv   # continue a partial run
 ```
 
 Output: `beatport_library_YYYYMMDD_HHmmss.csv`
+
+### Download a cart (basket)
+
+```bash
+uv run beatport-collector cart --list                          # your carts: id, name, markers
+uv run beatport-collector cart                                 # the default cart
+uv run beatport-collector cart --main                          # the main cart (named "cart")
+uv run beatport-collector cart --cart-name "2026 Catch up" --output basket.csv
+uv run beatport-collector cart --cart-id 235126572 --output basket.csv
+```
+
+Downloads the cart's direct tracks **plus every track of every release in
+it** (traversed via `/catalog/releases/{id}/tracks/`), de-duplicated by
+track id, to the same CSV columns as the purchase export (Purchase Date is
+blank). Release lookups are paced `--delay` seconds apart (default 2.0);
+a cart with many releases takes a few minutes.
+
+**Cart token required.** The carts endpoints (`/v4/my/carts/...`) are not
+in Beatport's public spec and answer `403` to a username/password login
+token (`app:docs`) — only a store token (`app:prostore`, application 197)
+may read them. Get one from your logged-in browser session (it expires in
+~10 minutes, so run `cart` promptly, and prefer the env var over `--token`
+so the token stays out of shell history and process lists):
+
+1. Log in at beatport.com and open any page (e.g. your cart).
+2. DevTools Console:
+   `(await fetch('/api/auth/session').then(r=>r.json())).token.accessToken`
+3. `BP_TOKEN=<token> uv run beatport-collector cart --main --output basket.csv`
+
+Selectors: none = the default cart; `--main` = the cart named `cart`
+(these differ once another cart is set as default); `--cart-name` is
+case-insensitive. A `403` prints these instructions and exits 2.
 
 ### Match local files to purchases
 
@@ -459,7 +492,7 @@ src/beatport_collector/
   paths.py          Windows <-> WSL <-> file:// URI conversion
   types.py          dataclasses for API payloads and CSV rows
   session.py        OAuth login against Beatport API v4
-  api.py            purchase-history paging and CSV export
+  api.py            purchase-history and cart paging (tracks + releases)
   http_client.py    all transport: auth header, gap gate, backoff, deadline
   catalog_api.py    catalog search + track details
   musicbrainz.py    fallback lookups when Beatport has nothing (no key)

@@ -15,14 +15,20 @@ from datetime import UTC, datetime
 from typing import Any, NoReturn
 
 import argcomplete
+import requests
 from dotenv import load_dotenv
 
 load_dotenv()
 
 from beatport_collector.api import (
+    fetch_all_cart_releases,
+    fetch_all_cart_tracks,
     fetch_all_downloads,
+    fetch_all_release_tracks,
+    fetch_carts,
     fetch_downloads_page,
     parse_downloads_page,
+    resolve_cart,
 )
 from beatport_collector.config import (
     DEFAULT_OUTPUT_DIR,
@@ -173,6 +179,57 @@ def run_resume(
         writer.writeheader()
         writer.writerows(all_rows)
     print(f"\n  DONE! {len(all_rows)} tracks saved to {out}")
+    return out
+
+
+def build_cart_filename(cart_id: int) -> str:
+    now = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+    return f"beatport_cart_{cart_id}_{now}.csv"
+
+
+def _cart_token(args: argparse.Namespace) -> str:
+    """Token for cart calls: --token, else BP_TOKEN, else the normal login.
+
+    A username/password login token (app:docs) gets 403 from /my/carts/;
+    only a store token (app:prostore, from a browser session) may read
+    carts, so the fallback usually fails with guidance in handle_cart.
+    """
+    return args.token or os.environ.get("BP_TOKEN") or _get_token(args)
+
+
+def run_cart(
+    token: str,
+    cart_id: int | None = None,
+    name: str | None = None,
+    main: bool = False,
+    output_path: str | None = None,
+    delay: float = 2.0,
+) -> str:
+    """Download one cart: direct tracks plus every track of its releases."""
+    carts = fetch_carts(token)
+    cart = resolve_cart(carts, cart_id=cart_id, name=name, main=main)
+    print(f"  Cart {cart.id} ({cart.name})")
+    tracks = fetch_all_cart_tracks(token, cart.id, progress_callback=_progress_callback)
+    releases = fetch_all_cart_releases(token, cart.id)
+    seen = {t.id for t in tracks}
+    added = 0
+    for i, release in enumerate(releases, 1):
+        jittered_sleep(delay)
+        release_tracks = fetch_all_release_tracks(token, release.id, delay=delay)
+        fresh = [t for t in release_tracks if t.id not in seen]
+        seen.update(t.id for t in release_tracks)
+        tracks.extend(fresh)
+        added += len(fresh)
+        print(
+            f"  Release {i}/{len(releases)}: {release.name} "
+            f"(+{len(fresh)} tracks, {len(tracks)} total)"
+        )
+    print(
+        f"  {len(tracks) - added} direct tracks + {len(releases)} releases (+{added} tracks)"
+    )
+    out = output_path or os.path.join(DEFAULT_OUTPUT_DIR, build_cart_filename(cart.id))
+    write_csv(tracks, out)
+    print(f"  Saved {len(tracks)} tracks to {out}")
     return out
 
 
@@ -415,6 +472,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     _download_parser(sub)
     _resume_parser(sub)
+    _cart_parser(sub)
     _catalog_parser(sub)
     _scan_tags_parser(sub)
     _scan_parser(sub)
@@ -439,6 +497,49 @@ def _resume_parser(sub):
     p.add_argument("existing_csv", help="Path to existing partial CSV")
     p.add_argument("--max-pages", type=int, default=MAX_PAGES_PER_SESSION)
     p.add_argument("--delay", type=float, default=5.0)
+    _add_credentials(p)
+    return p
+
+
+def _cart_parser(sub):
+    p = sub.add_parser(
+        "cart",
+        help="List Beatport carts (baskets), or download a cart's tracks to CSV",
+    )
+    p.add_argument(
+        "--list", action="store_true", help="List carts instead of downloading"
+    )
+    pick = p.add_mutually_exclusive_group()
+    pick.add_argument(
+        "--main", action="store_true", help="Download the main cart (named 'cart')"
+    )
+    pick.add_argument(
+        "--cart-id", type=int, default=None, help="Download the cart with this id"
+    )
+    pick.add_argument(
+        "--cart-name",
+        type=str,
+        default=None,
+        help="Download the cart with this name (case-insensitive)",
+    )
+    p.add_argument(
+        "--output",
+        default=None,
+        help="Output CSV path (default: beatport_cart_<id>_<timestamp>.csv)",
+    )
+    p.add_argument(
+        "--delay",
+        type=float,
+        default=2.0,
+        help="Delay between release lookups, seconds (rate-limit respect)",
+    )
+    p.add_argument(
+        "--token",
+        type=str,
+        default=None,
+        help="Beatport store access token (or set BP_TOKEN); a username/password "
+        "login token gets 403 from the carts endpoints",
+    )
     _add_credentials(p)
     return p
 
@@ -805,6 +906,49 @@ def handle_resume(args: argparse.Namespace) -> int:
     return 0
 
 
+def handle_cart(args: argparse.Namespace) -> int:
+    token = _cart_token(args)
+    try:
+        if args.list:
+            for c in fetch_carts(token):
+                marker = " (default)" if c.is_default else ""
+                if c.name == "cart":
+                    marker += " (main)"
+                print(f"  {c.id}  {c.name}{marker}")
+            return 0
+        out = run_cart(
+            token,
+            cart_id=args.cart_id,
+            name=args.cart_name,
+            main=args.main,
+            output_path=args.output,
+            delay=args.delay,
+        )
+        print(f"Done. Output: {out}")
+        return 0
+    except requests.HTTPError as e:
+        if e.response is not None and e.response.status_code == 403:
+            print(
+                "  Cart access denied (403): carts need a Beatport store "
+                "token (app:prostore); a username/password login token "
+                "cannot read them."
+            )
+            print(
+                "  In your logged-in browser on beatport.com, run in DevTools "
+                "Console: (await fetch('/api/auth/session').then(r=>r.json()))"
+                ".token.accessToken"
+            )
+            print(
+                "  Then set BP_TOKEN=<that token> (expires in ~10 minutes, "
+                "so run promptly) or pass --token."
+            )
+            return 2
+        raise
+    except ValueError as e:
+        print(f"  {e}")
+        return 1
+
+
 def handle_catalog(args: argparse.Namespace) -> int:
     if not os.path.isdir(args.music_dir):
         print(f"Directory not found: {args.music_dir}")
@@ -1030,6 +1174,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     _HANDLERS = {
         "download": handle_download,
         "resume": handle_resume,
+        "cart": handle_cart,
         "catalog": handle_catalog,
         "scan-tags": handle_scan_tags,
         "scan": handle_scan,

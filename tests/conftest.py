@@ -16,6 +16,7 @@ import pytest
 CREDENTIAL_VARS = (
     "BP_USERNAME",
     "BP_PASSWORD",
+    "BP_TOKEN",
     "DISCOGS_TOKEN",
 )
 
